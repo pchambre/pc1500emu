@@ -501,6 +501,15 @@ class ExpansionMock {
   static constexpr uint8_t kCommandWifiForget = 0x65;
   static constexpr uint8_t kCommandWifiConfig = 0x7A;    // WFCONFIG's listing (2026-10-18)
   static constexpr uint8_t kCommandFactoryReset = 0x7B;  // ECINIT's erase (2026-10-18)
+  // ECUPDATE (2026-11-19, pc_exp.h EXP_COMMAND_FW_*): an update file opened,
+  // staged a step at a time, installed; and why one failed (EXP_FW_ERR_*)
+  static constexpr uint8_t kCommandFwOpen = 0x91;
+  static constexpr uint8_t kCommandFwStage = 0x92;
+  static constexpr uint8_t kCommandFwInstall = 0x93;
+  static constexpr uint8_t kCommandFwCancel = 0x94;
+  static constexpr uint8_t kFwErrOpen = 1, kFwErrNotFw = 2, kFwErrBoard = 3, kFwErrRead = 6, kFwErrCrc = 7,
+                           kFwErrState = 9;
+  static constexpr size_t kFwStep = 16 * 1024;  // monitor.c FW_STEP
   static constexpr uint8_t kCommandFnBlmsgs = 0x7C;  // the BLMSGS function's value (2026-10-18)
   static constexpr uint8_t kCommandFnWfstat = 0x66;  // the WFSTAT function's value
   // SSH (2026-10-07): EXP_COMMAND_SSH_OPEN..FORGET, 0x68-0x6F -- ssh_mock.h
@@ -712,6 +721,11 @@ class ExpansionMock {
   void simulateBleRelink() { bleLinks_++; }
   // Test-only: how many times ECINIT erased everything.
   int factoryResets() const { return factoryResets_; }
+  // Test-only: ECUPDATE's installs, and the version of the last one (the
+  // real firmware restarts into it; the mock just counts).
+  int fwInstalls() const { return fwInstalls_; }
+  const std::string& fwInstalledVersion() const { return fwInstalledVersion_; }
+  bool fwFileOpen() const { return fwOpen_; }
   // Test-only, the clock (2026-10-08): with a clock, the fake peer is the
   // host app, which BLCON asks for the time (UTC ms, UTC offset in s);
   // without one (the default) it's another PC-1500, which isn't asked.
@@ -1217,6 +1231,15 @@ class ExpansionMock {
   uint32_t bleLinks_ = 0;  // counts the fake peer's links: its session(), for ZIP's mirror
   std::string bleLastHost_;  // BLCON with no name connects to it (2026-10-18)
   int factoryResets_ = 0;
+  // ECUPDATE (2026-11-19): what monitor.c's FwOpen()/FwStage() keep
+  uint8_t fwCommand(uint8_t cmd, std::vector<uint8_t>& window);
+  std::vector<uint8_t> fwImage_;
+  std::string fwVersion_;
+  uint32_t fwImageCrc_ = 0, fwCrc_ = 0;
+  size_t fwDone_ = 0;
+  bool fwOpen_ = false, fwStaged_ = false;
+  int fwInstalls_ = 0;
+  std::string fwInstalledVersion_;
   bool blePeerClock_ = false;
   int64_t blePeerUtcMs_ = 0;
   int32_t blePeerOffsetS_ = 0;
@@ -1234,7 +1257,10 @@ class ExpansionMock {
   std::vector<uint8_t> flFlash_ = std::vector<uint8_t>(8192, 0xFF);  // the FL store's two sectors (kept across simulateColdBoot())
   // slot 0: function keys (1 sector), slot 1: state (9 sectors) -- sizes as
   // in the firmware's flash_layout.h; erased flash reads 0xFF
-  std::vector<uint8_t> stores_[2] = {std::vector<uint8_t>(4096, 0xFF), std::vector<uint8_t>(9 * 4096, 0xFF)};
+  // FNSAVE's, STSAVE's, and (the card's) STSAVE ALL's other banks: slots 0, 1 and 11
+  std::vector<uint8_t> stores_[3] = {std::vector<uint8_t>(4096, 0xFF), std::vector<uint8_t>(9 * 4096, 0xFF),
+                                    std::vector<uint8_t>(16 * 4096, 0xFF)};
+  static constexpr uint8_t kStoreSlotStbanks = 11;  // pc_exp.h EXP_STORE_SLOT_STBANKS
   // The window of the keyword command in progress, for runKeywordCommand().
   std::vector<uint8_t>* kwWindow_ = nullptr;
   static uint8_t runKeywordCommand(uint8_t cmd, void* ctx);

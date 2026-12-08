@@ -6301,6 +6301,31 @@ void testZipKeyCodes() {
   }
 }
 
+// ZIP's own ' [ ] (2026-12-02): SHOWLN draws the console's line through
+// ROM1's user font with GLYPHS (codes 80H-82H at ZIPORG), ROM1's box for
+// 27H no more; 785DH/785EH are put back at once, and the transcript keeps
+// the plain apostrophe.
+void testZipGlyphs() {
+  auto g = zipStart("testZipGlyphs", "zork1.z3");
+  if (!g) return;
+  auto* m = g->f->m.get();
+  const uint8_t font785D = m->bus.readME0(0x785D), font785E = m->bus.readME0(0x785E);
+  CHECK(g->command("FOO"));
+  std::string buf;  // LCDBUF (zip.asm 6DC0H): the line as drawn
+  for (int i = 0; i < 26; i++) buf += static_cast<char>(m->bus.readME0(static_cast<uint16_t>(0x6DC0 + i)));
+  std::printf("  LCD line: \"%s\"\n", buf.c_str());
+  size_t at = buf.find('\x82');
+  CHECK(at != std::string::npos && buf.find('\'') == std::string::npos);
+  if (at == std::string::npos) return;
+  pc1500::Lcd lcd;
+  auto read = [&](uint16_t a) { return m->bus.readME0(a); };
+  std::vector<uint8_t> cols;
+  for (int c = 0; c < 5; c++) cols.push_back(lcd.columnBits(static_cast<int>(at) * 6 + c, true, read));
+  CHECK(cols == std::vector<uint8_t>({0x00, 0x0B, 0x07, 0x00, 0x00}));
+  CHECK(m->bus.readME0(0x785D) == font785D && m->bus.readME0(0x785E) == font785E);
+  CHECK(g->transcript().find("I don't know the word") != std::string::npos);
+}
+
 void testZipTypingSpeed() {
   auto g = zipStart("testZipTypingSpeed", "zork1.z3", 10);
   if (!g) return;
@@ -7421,6 +7446,178 @@ void testCommandHistory() {
 // HELP (2026-11-10, RP2350/help.h): a line per keyword in TERM's window --
 // an exact name alone, else every name holding the query; Left/Right
 // scroll, Up/Down step, CL or BREAK leave. Nothing matching shows a line.
+// ECUPDATE (2026-11-19, RP2350/fw_update.h): new firmware from an update
+// file. The mock checks the header and the board, "stages" a step at a time
+// and counts the install; the keyword's flow is the real keywords.c's. Y
+// ends in REBOOT: the PC-1500 resets and comes back.
+static uint32_t ecuCrc32(const uint8_t* p, size_t n) {
+  uint32_t crc = 0xFFFFFFFFu;
+  while (n--) {
+    crc ^= *p++;
+    for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+  }
+  return ~crc;
+}
+
+static std::vector<uint8_t> ecuFile(uint8_t board, const std::string& version, const std::vector<uint8_t>& image,
+                                    bool goodImageCrc = true) {
+  std::vector<uint8_t> h(64, 0);
+  const char magic[8] = {'P', 'C', '1', '5', 'E', 'C', 'U', 0x1A};
+  std::copy(magic, magic + 8, h.begin());
+  auto put32 = [&](size_t at, uint32_t v) {
+    for (int i = 0; i < 4; i++) h[at + i] = static_cast<uint8_t>(v >> (8 * i));
+  };
+  h[8] = 1;   // format
+  h[10] = 64; // header size
+  h[12] = board;
+  std::copy(version.begin(), version.end(), h.begin() + 16);
+  put32(24, static_cast<uint32_t>(image.size()));
+  put32(28, ecuCrc32(image.data(), image.size()) ^ (goodImageCrc ? 0u : 1u));
+  put32(60, ecuCrc32(h.data(), 60));
+  h.insert(h.end(), image.begin(), image.end());
+  return h;
+}
+
+void testEcupdate() {
+  auto f = bleFixture("testEcupdate");
+  if (!f) return;
+  BootedMachine& m = *f->m;
+  auto put = [&](const char* name, const std::vector<uint8_t>& bytes) {
+    std::ofstream out(f->sdDir / name, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  };
+  const std::vector<uint8_t> image = testBytes(40000);  // three 16K steps
+
+  // no name: the card's listing, L picks (the only file there)
+  put("UP.ECU", ecuFile(1, "9.87", image));
+  CHECK(f->run("ECUPDATE") == 0);
+  f->key(pc1500::Key::L);
+  CHECK(f->shown() == "PICO 2 W FW 9.87. PROCEED?");
+  f->key(pc1500::Key::N);  // anything but Y: nothing installed, the file closed
+  CHECK(f->mock->fwInstalls() == 0);
+  CHECK(!f->mock->fwFileOpen());
+
+  CHECK(f->run("ECUPDATE \"NONE.ECU\"") == 0);
+  CHECK(f->shown() == "ECUPDATE: NO SUCH FILE");
+  f->key(pc1500::Key::Ent);
+  put("JUNK.ECU", testBytes(500));
+  CHECK(f->run("ECUPDATE \"JUNK.ECU\"") == 0);
+  CHECK(f->shown() == "ECUPDATE: NOT AN UPDATE");
+  f->key(pc1500::Key::Ent);
+  put("CARD.ECU", ecuFile(3, "9.87", image));
+  CHECK(f->run("ECUPDATE \"CARD.ECU\"") == 0);  // this is the Pico 2 W dongle
+  CHECK(f->shown() == "ECUPDATE: FOR CARD");
+  f->key(pc1500::Key::Ent);
+
+  // a bad image: found out once it's all staged, and nothing installed
+  put("BAD.ECU", ecuFile(1, "9.87", image, false));
+  CHECK(f->run("ECUPDATE \"BAD.ECU\"") == 0);
+  CHECK(f->shown() == "PICO 2 W FW 9.87. PROCEED?");
+  f->key(pc1500::Key::Y);
+  CHECK(f->shown() == "ECUPDATE: BAD CRC");
+  f->key(pc1500::Key::Ent);
+  CHECK(f->mock->fwInstalls() == 0);
+
+  // BREAK while staging (a bigger image: many steps): stopped, nothing installed
+  put("BIG.ECU", ecuFile(1, "9.87", testBytes(400000)));
+  CHECK(f->run("ECUPDATE \"BIG.ECU\"") == 0);
+  tapKey(m, pc1500::Key::Y);
+  for (long i = 0; i < 100'000; i++) stepOne(m);
+  m.cpu.pressOnKey();
+  m.bus.ioPort().setOnKeyLine(true);
+  m.cpu.requestMI();
+  m.bus.ioPort().setOnKeyLine(false);
+  CHECK(waitForIdle(m, 20'000'000));
+  CHECK(f->shown() == "ECUPDATE: STOPPED");
+  f->key(pc1500::Key::Ent);
+  CHECK(f->mock->fwInstalls() == 0);
+  CHECK(!f->mock->fwFileOpen());
+
+  // Y: staged in steps, installed, and the PC-1500 reset by the REBOOT
+  CHECK(f->run("ECUPDATE \"UP.ECU\"") == 0);
+  tapKey(m, pc1500::Key::Y);
+  CHECK(waitForIdle(m, 60'000'000));
+  CHECK(f->mock->fwInstalls() == 1);
+  CHECK(f->mock->fwInstalledVersion() == "9.87");
+  CHECK(f->run("A=7*6") == 0);  // BASIC back after the reset
+
+  // the card's own name on its prompt
+  auto c = bleFixture("testEcupdateCard", 0, 0x2800, false, true);
+  if (!c) return;
+  {
+    std::ofstream out(c->sdDir / "CARD.ECU", std::ios::binary);
+    std::vector<uint8_t> bytes = ecuFile(3, "1.01", image);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  }
+  CHECK(c->run("ECUPDATE \"CARD.ECU\"") == 0);
+  CHECK(c->shown() == "CARD FW 1.01. PROCEED?");
+  c->key(pc1500::Key::N);
+  CHECK(c->mock->fwInstalls() == 0);
+}
+
+// STSAVE ALL (2026-11-19): on the card, the four other banks and each
+// bank's BASIC pointers too; STLOAD restores what the save holds -- an ALL
+// save's banks, and the bank that was in. Plain STSAVE leaves the banks
+// alone, and ALL is ERROR 1 where there are no banks.
+void testStsaveAllBanks() {
+  auto f = bleFixture("testStsaveAllBanks", 0, 0x2800, false, true);
+  if (!f) return;
+  pc1500::Bus& bus = f->m->bus;
+  using Mock = pc1500::ExpansionMock;
+  auto poke = [&](int bank, uint8_t v) {  // 3F00H of a bank, out of BASIC's way
+    uint8_t was = f->mock->cardV();
+    f->mock->setCardV(static_cast<uint8_t>(Mock::cardVForBank(bank)));
+    bus.writeME0(0x3F00, v);
+    bus.writeME0(0x3FFF, static_cast<uint8_t>(v ^ 0xFF));
+    f->mock->setCardV(was);
+  };
+  auto peek = [&](int bank) {
+    uint8_t was = f->mock->cardV();
+    f->mock->setCardV(static_cast<uint8_t>(Mock::cardVForBank(bank)));
+    uint16_t v = static_cast<uint16_t>(bus.readME0(0x3F00) << 8 | bus.readME0(0x3FFF));
+    f->mock->setCardV(was);
+    return v;
+  };
+  auto want = [](uint8_t v) { return static_cast<uint16_t>(v << 8 | (v ^ 0xFF)); };
+
+  for (int b = 0; b < 5; b++) poke(b, static_cast<uint8_t>(0x10 + b));
+  std::array<std::array<uint8_t, 4>, Mock::kCardBankCount> ptrs{};
+  for (int b = 0; b < 5; b++) ptrs[b] = {0x00, 0xC5, static_cast<uint8_t>(0x10 + b), 0x00};
+  f->mock->setBankPtrs(ptrs);
+  CHECK(f->run("STSAVE ALL") == 0);
+  CHECK(Mock::cardBankForV(f->mock->cardV()) == 0);  // the bank that was in, back
+  for (int b = 0; b < 5; b++) poke(b, 0xEE);
+  auto other = ptrs;
+  for (auto& p : other) p = {0xFF, 0xFF, 0xFF, 0xFF};
+  f->mock->setBankPtrs(other);
+  CHECK(f->run("STLOAD") == 0);
+  for (int b = 0; b < 5; b++) CHECK(peek(b) == want(static_cast<uint8_t>(0x10 + b)));
+  CHECK(f->mock->bankPtrs() == ptrs);
+  CHECK(Mock::cardBankForV(f->mock->cardV()) == 0);
+
+  // saved with bank 2 in: STLOAD from bank 0 ends with bank 2 in
+  f->mock->setCardV(static_cast<uint8_t>(Mock::cardVForBank(2)));
+  CHECK(f->run("STSAVE ALL") == 0);
+  CHECK(Mock::cardBankForV(f->mock->cardV()) == 2);
+  poke(4, 0x99);
+  f->mock->setCardV(0);
+  CHECK(f->run("STLOAD") == 0);
+  CHECK(Mock::cardBankForV(f->mock->cardV()) == 2);
+  CHECK(peek(4) == want(0x14));
+  f->mock->setCardV(0);
+
+  // plain STSAVE: 0000H-7FFFH only, the other banks left as they are
+  CHECK(f->run("STSAVE") == 0);
+  poke(3, 0x55);
+  CHECK(f->run("STLOAD") == 0);
+  CHECK(peek(3) == want(0x55));
+  CHECK(f->run("STSAVE ALLX") == 1);
+
+  auto d = bleFixture("testStsaveAllDongle");  // no banks
+  if (!d) return;
+  CHECK(d->run("STSAVE ALL") == 1);
+}
+
 void testHelp() {
 #ifndef PC1500_HAVE_EXPANSION_KEYWORDS
   std::printf("SKIP: testHelp -- built without the firmware sources.\n");
@@ -9041,6 +9238,8 @@ int main(int argc, char** argv) {
   RUN(testExternalKeyboardDriver);
   RUN(testCommandHistory);
   RUN(testHelp);
+  RUN(testEcupdate);
+  RUN(testStsaveAllBanks);
   RUN(testHistoryStageSleep);
   RUN(testPowerOnSleepConfigs);
   RUN(testBlkbdPairsKeyboard);
@@ -9088,6 +9287,7 @@ int main(int argc, char** argv) {
   RUN(testFlZwrap);
   RUN(testZipTypingSpeed);
   RUN(testZipKeyCodes);
+  RUN(testZipGlyphs);
   RUN(testBlePrintText);
   RUN(testBleListMatchesDetokenizer);
   RUN(testBleListBreak);

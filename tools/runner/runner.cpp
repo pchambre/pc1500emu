@@ -15,11 +15,20 @@
 //   --call ADDR    CALL address (default: the load address)
 //   --new ADDR     type NEW &ADDR first, reserving the program's RAM
 //   --banked NAME  a banked module at 0000H: CE-163, CE-1638 or CE-163F
+//   --pc1500a      a PC-1500A (6K at 4000H, its own RAM at 7C00H, a CE
+//                  device's switch at 6800H); a PC-1501 is the same
 //   --card         the internal expansion card: BANK 0-4 at 0000H (with
 //                  --expansion; --ramext 10240 as the card fills 4800H too)
 //   --expansion FILE  the expansion module's ROM (rom_8800.bin) at 8800H,
 //                  its MCU the emulator's mock, as the emulator loads it
 //   --sd DIR       the expansion module's SD card: a host directory
+//   --mconf NAME=V the module's MCU setting NAME (MCONF's: BLKBD, BLDISP,
+//                  HISTORY, SLEEPWAIT...) set to V (repeatable; -1 as
+//                  MCONF takes it). The module is then in from reset, so
+//                  its boot code runs as at power-on -- BLKBD's keyboard
+//                  driver is armed only there
+//   --link NAME    BLCON "NAME" before the CALL: the mock's peer linked
+//                  (the Screen pane needs a link)
 //   --bank N:FILE:ADDR  load FILE into bank N at ADDR (hex) before the
 //                  CALL (repeatable), the banked module's or the card's;
 //                  bank 0 is put back after, with the bank number where
@@ -37,6 +46,14 @@
 //                 or a character; then 250 ms
 //   w:MS          run MS milliseconds
 //   s             print the screen
+//   b:TEXT        type TEXT on the module's Bluetooth keyboard (the
+//                 firmware's key sequencer, in the mock): '_' a space;
+//                 b:ENT ENTER, b:BREAK its ON; then 250 ms
+//   m             print the Screen pane's records since the last m or M
+//   M:KIND:TEXT   run (at most 2 s) until a record since the last m or M
+//                 is of KIND (L line, O output, E the line being typed --
+//                 M:E:3:TEXT also checks its cursor column -- or * any)
+//                 and contains TEXT; fails if none
 //   u:TEXT:MS     run until the screen contains TEXT, at most MS; fails on
 //                 timeout
 //   a:TEXT:MS:KEY tap KEY (a name as for k:, or a character) every 500 ms
@@ -51,8 +68,8 @@
 //
 // Exit status: 0 if every check passed, 1 if one failed, 2 on bad usage.
 // The LCD is read with the ROM's own font, learned at startup from BASIC
-// PRINTs; a character drawn inverted reads as its lowercase, an
-// unrecognized cell as '~'.
+// PRINTs, and the C library's ' [ ]; a character drawn inverted reads as
+// its lowercase, an unrecognized cell as '~'.
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -182,6 +199,16 @@ void learnFont(Machine& m) {
   learnPrinted(m, "0123456789 .,;:!?+-*/=<>()", false);
   learnPrinted(m, "#$%&@^", false);
   learnPrinted(m, "abcdefghijklmnopqrstuvwxyz", true);
+  // ROM1's font has no ', [ or ]: the LH5801 C library draws its own
+  // (sdcc-pc1500 device/lib/lh5801/lcd_draw.asm), five columns, bit 0 top
+  auto shape = [](std::initializer_list<uint8_t> cols) {
+    uint64_t g = 0;
+    for (uint8_t c : cols) g = (g << 8) | c;
+    return g;
+  };
+  glyphs[shape({0x00, 0x0B, 0x07, 0x00, 0x00})] = '\'';
+  glyphs[shape({0x00, 0x7F, 0x41, 0x41, 0x00})] = '[';
+  glyphs[shape({0x00, 0x41, 0x41, 0x7F, 0x00})] = ']';
   m.tap(Key::Cl);
   m.ms(100);
 }
@@ -259,6 +286,53 @@ bool splitAddr(const std::string& arg, std::string* addr, std::string* rest) {
   return true;
 }
 
+// The Screen pane's DISPLAY records (RP2350/screen.h), as the mock's peer
+// took them: kind, then the text -- for SCREEN_EDIT, the cursor first.
+struct ScreenRecord {
+  int kind;
+  int cursor;
+  std::string text;
+};
+
+std::vector<ScreenRecord> screenRecords(Machine& m) {
+  std::vector<ScreenRecord> out;
+  for (const auto& p : m.bus.expansionMock().bleDisplay())
+    for (size_t at = 0; at + 2 <= p.size() && at + 2 + p[at + 1] <= p.size(); at += 2u + p[at + 1]) {
+      ScreenRecord r{p[at], -1, std::string(p.begin() + static_cast<long>(at) + 2,
+                                            p.begin() + static_cast<long>(at) + 2 + p[at + 1])};
+      if (r.kind == 3 && !r.text.empty()) {
+        r.cursor = static_cast<int8_t>(r.text[0]);
+        r.text.erase(0, 1);
+      }
+      out.push_back(r);
+    }
+  return out;
+}
+
+const char* kindName(int kind) {
+  static const char* names[] = {"?", "LINE", "OUTPUT", "EDIT", "CLEAR", "STATUS", "GAME"};
+  return kind >= 0 && kind <= 6 ? names[kind] : "?";
+}
+
+std::string printable(const std::string& s) {
+  std::string out;
+  for (char c : s) {
+    if (c >= 0x20 && c < 0x7F) {
+      out += c;
+    } else {
+      char hex[8];
+      std::snprintf(hex, sizeof hex, "\\x%02X", static_cast<uint8_t>(c));
+      out += hex;
+    }
+  }
+  return out;
+}
+
+const std::map<std::string, int> kMconfIds = {
+    {"LED", 0},        {"SLEEPWAIT", 1}, {"LOGSIZE", 2},     {"LOGINFO", 3},   {"LOGGEN", 4},
+    {"AUTOSTAGE", 6},  {"BLKBD", 7},     {"POWMANDELAY", 8}, {"KBDLAYOUT", 9}, {"HISTORY", 10},
+    {"BRIDGEINT", 11}, {"TIMESYNC", 12}, {"BLDISP", 13},     {"BLDEBUG", 14}};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -279,6 +353,9 @@ int main(int argc, char** argv) {
   std::string expansion;
   std::string sdDir;
   bool card = false;
+  bool pc1500a = false;
+  std::vector<std::pair<int, uint16_t>> mconf;
+  std::string link;
   std::vector<std::string> bankLoads;
   bool quiet = false;
   std::vector<std::string> script;
@@ -298,9 +375,20 @@ int main(int argc, char** argv) {
     else if (a == "--new") reserve = next();
     else if (a == "--banked") banked = next();
     else if (a == "--card") card = true;
+    else if (a == "--pc1500a") pc1500a = true;
     else if (a == "--expansion") expansion = next();
     else if (a == "--sd") sdDir = next();
     else if (a == "--bank") bankLoads.push_back(next());
+    else if (a == "--mconf") {
+      std::string v = next();
+      size_t eq = v.find('=');
+      auto it = eq == std::string::npos ? kMconfIds.end() : kMconfIds.find(v.substr(0, eq));
+      if (it == kMconfIds.end()) {
+        std::fprintf(stderr, "--mconf NAME=V, NAME one of MCONF's settings, not %s\n", v.c_str());
+        return 2;
+      }
+      mconf.push_back({it->second, static_cast<uint16_t>(std::stol(v.substr(eq + 1)))});
+    } else if (a == "--link") link = next();
     else if (a == "--map") loadMap(next().c_str());
     else if (a == "-q") quiet = true;
     else if (a == "-f") {
@@ -334,24 +422,40 @@ int main(int argc, char** argv) {
     }
     m.bus.setBankedModule(module);
   }
+  if (pc1500a) m.bus.setMachineVariant(pc1500::Bus::MachineVariant::PC1500A);
   if (card) m.bus.setInternalCard(true);
-  m.cpu.reset();
-  while (!m.cpu.halted() && m.cycles < 20'000'000) m.step(1);
-  m.step(4'000'000);
-  if (!expansion.empty()) {
+  if (!mconf.empty() && expansion.empty()) {
+    std::fprintf(stderr, "--mconf needs --expansion\n");
+    return 2;
+  }
+  auto loadModule = [&]() {
     std::vector<uint8_t> expRom = readFile(expansion.c_str());
     if (expRom.empty()) {
       std::fprintf(stderr, "can't read %s\n", expansion.c_str());
-      return 2;
+      std::exit(2);
     }
     m.bus.loadExpansionModule(0, expRom.data(), expRom.size(), 0x8800, false, false, 0x8000, 0x800, 0x87FF);
     if (!sdDir.empty()) m.bus.expansionMock().setRootDir(sdDir);
-  }
+    for (const auto& [id, value] : mconf) m.bus.expansionMock().setConfigValue(id, value);
+  };
+  if (!mconf.empty()) loadModule();  // in from reset: its boot code runs
+  m.cpu.reset();
+  while (!m.cpu.halted() && m.cycles < 20'000'000) m.step(1);
+  m.step(4'000'000);
+  if (!expansion.empty() && mconf.empty()) loadModule();
   m.tap(Key::Cl);
   m.type("NEW0");  // the cold-boot state, cleared as on a real machine
   m.tap(Key::Ent);
   m.ms(300);
   learnFont(m);
+  if (!link.empty()) {
+    m.tap(Key::Cl);
+    m.type("BLCON \"" + link + "\"");
+    m.tap(Key::Ent);
+    m.ms(1500);
+    m.tap(Key::Ent);
+    m.ms(300);
+  }
   if (!reserve.empty()) {
     m.tap(Key::Cl);
     m.type("NEW &" + reserve);
@@ -400,6 +504,7 @@ int main(int argc, char** argv) {
       {"ENT", Key::Ent},   {"CL", Key::Cl},       {"UP", Key::Up},       {"DOWN", Key::Down},
       {"LEFT", Key::Left}, {"RIGHT", Key::Right}, {"SPACE", Key::Space}, {"SHIFT", Key::Shift},
       {"DEF", Key::Def},   {"SML", Key::Sml},     {"OFF", Key::Off},     {"MODE", Key::Mode}};
+  size_t screenSeen = 0;  // the pane's records m/M have gone past
   int failures = 0;
   auto fail = [&](const std::string& tok, const std::string& why) {
     std::printf("%8.2fs FAIL %s: %s |%s|\n", m.seconds(), tok.c_str(), why.c_str(), screen(m).c_str());
@@ -420,6 +525,59 @@ int main(int argc, char** argv) {
       m.ms(kKeyPaceMs);
     } else if (tok.rfind("w:", 0) == 0) {
       m.ms(std::stol(arg));
+    } else if (tok.rfind("b:", 0) == 0) {
+      pc1500::ExpansionMock& mock = m.bus.expansionMock();
+      bool ok = true;
+      if (arg == "ENT")
+        ok = mock.kbdChar('\r');
+      else if (arg == "BREAK")
+        mock.kbdBreak();
+      else
+        for (char c : spaces(arg)) ok = mock.kbdChar(c) && ok;
+      if (!ok) fail(tok, "no Bluetooth key for it (or no keyboard in the mock)");
+      for (int t = 0; t < 5000 && mock.kbdBusy(); t += 10) m.ms(10);
+      m.ms(kKeyPaceMs);
+    } else if (tok == "m") {
+      auto recs = screenRecords(m);
+      for (; screenSeen < recs.size(); screenSeen++) {
+        const ScreenRecord& r = recs[screenSeen];
+        if (r.kind == 3)
+          std::printf("%8.2fs [pane] %s %d \"%s\"\n", m.seconds(), kindName(r.kind), r.cursor,
+                      printable(r.text).c_str());
+        else
+          std::printf("%8.2fs [pane] %s \"%s\"\n", m.seconds(), kindName(r.kind), printable(r.text).c_str());
+      }
+    } else if (tok.rfind("M:", 0) == 0) {
+      // M:KIND:TEXT, or M:E:CURSOR:TEXT
+      size_t c = arg.find(':');
+      std::string kind = arg.substr(0, c), rest = c == std::string::npos ? "" : arg.substr(c + 1);
+      int cursor = -2;
+      if (kind == "E" && rest.find(':') != std::string::npos && std::isdigit(static_cast<unsigned char>(rest[0]))) {
+        cursor = std::stoi(rest.substr(0, rest.find(':')));
+        rest = rest.substr(rest.find(':') + 1);
+      }
+      std::string text = spaces(rest);
+      const int want = kind == "L" ? 1 : kind == "O" ? 2 : kind == "E" ? 3 : 0;
+      bool found = false;
+      for (long t = 0; t <= 2000 && !found; t += 10) {
+        auto recs = screenRecords(m);
+        for (size_t i = screenSeen; i < recs.size() && !found; i++)
+          if ((!want || recs[i].kind == want) && recs[i].text.find(text) != std::string::npos &&
+              (cursor == -2 || recs[i].cursor == cursor)) {
+            found = true;
+            screenSeen = i + 1;
+          }
+        if (!found) m.ms(10);
+      }
+      if (!found) {
+        auto recs = screenRecords(m);
+        for (size_t i = screenSeen; i < recs.size(); i++)
+          std::printf("    [pane] %s %d \"%s\"\n", kindName(recs[i].kind), recs[i].cursor,
+                      printable(recs[i].text).c_str());
+        fail(tok, "no such Screen pane record");
+      } else if (!quiet) {
+        std::printf("%8.2fs [pane] found %s\n", m.seconds(), tok.c_str());
+      }
     } else if (tok == "s") {
       std::printf("%8.2fs |%s|\n", m.seconds(), screen(m).c_str());
     } else if (tok.rfind("u:", 0) == 0) {

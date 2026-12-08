@@ -14,6 +14,7 @@
 #include "basic_xlate.h"
 #include "ble_paths.h"
 #include "fl_store.h"
+#include "fw_update.h"
 #include "help.h"
 #include "kbd_seq.h"
 #include "keywords.h"
@@ -438,8 +439,8 @@ uint8_t ExpansionMock::dispatchCommand(uint8_t cmd, std::vector<uint8_t>& window
     case kCommandStoreWrite:
     case kCommandStoreRead: {
       const uint8_t* p = &window[kStoreParams];
-      if (p[0] > 1) return kStatusError;
-      std::vector<uint8_t>& store = stores_[p[0]];
+      if (p[0] > 1 && !(p[0] == kStoreSlotStbanks && isCard())) return kStatusError;
+      std::vector<uint8_t>& store = stores_[p[0] == kStoreSlotStbanks ? 2 : p[0]];
       size_t offset = (p[1] << 8) | p[2], len = (p[3] << 8) | p[4];
       if (cmd == kCommandStoreErase) {
         std::fill(store.begin(), store.end(), 0xFF);
@@ -578,6 +579,11 @@ uint8_t ExpansionMock::dispatchCommand(uint8_t cmd, std::vector<uint8_t>& window
     case kCommandFactoryReset:  // the real firmware restarts after it
       factoryResets_++;
       return kStatusSuccess;
+    case kCommandFwOpen:
+    case kCommandFwStage:
+    case kCommandFwInstall:
+    case kCommandFwCancel:
+      return fwCommand(cmd, window);
     case kCommandLogClear:
       return kStatusSuccess;
     case kCommandLogSetInfoEnabled:
@@ -749,6 +755,81 @@ uint8_t ExpansionMock::getSdVolumeSize(std::vector<uint8_t>& window) {
   window[2] = static_cast<uint8_t>(v >> 8);
   window[3] = static_cast<uint8_t>(v);
   return kStatusSuccess;
+}
+
+// ECUPDATE (2026-11-19): monitor.c's FwOpen/FwStage/FwInstall, with the
+// file read into memory instead of staged in flash. This board is the card
+// or the Pico 2 W dongle, as setBoard() says.
+uint8_t ExpansionMock::fwCommand(uint8_t cmd, std::vector<uint8_t>& window) {
+#ifdef PC1500_HAVE_EXPANSION_KEYWORDS
+  auto fail = [&](uint8_t why) {
+    fwOpen_ = fwStaged_ = false;
+    window[0] = why;
+    return kStatusError;
+  };
+  auto put32 = [&](size_t at, uint32_t v) {
+    for (int i = 0; i < 4; i++) window[at + i] = static_cast<uint8_t>(v >> (24 - 8 * i));
+  };
+  switch (cmd) {
+    case kCommandFwOpen: {
+      fwOpen_ = fwStaged_ = false;
+      std::string name = readLengthPrefixedString(window);
+      fs::path path = name.empty() ? fs::path() : resolvePath(name);
+      std::ifstream in(path, std::ios::binary);
+      if (path.empty() || !in) return fail(kFwErrOpen);
+      std::vector<uint8_t> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      fw_header_t h;
+      if (file.size() < FW_HEADER_SIZE || !fw_header_parse(file.data(), &h) ||
+          file.size() != FW_HEADER_SIZE + h.image_len)
+        return fail(kFwErrNotFw);
+      const uint8_t here = isCard() ? FW_BOARD_CARD : FW_BOARD_PICO2W;
+      if (h.board != here) {
+        window[1] = h.board;
+        return fail(kFwErrBoard);
+      }
+      fwImage_.assign(file.begin() + FW_HEADER_SIZE, file.end());
+      fwVersion_ = h.version;
+      fwImageCrc_ = h.image_crc;
+      fwCrc_ = 0;
+      fwDone_ = 0;
+      fwOpen_ = true;
+      window[0] = h.board;
+      std::fill(window.begin() + 1, window.begin() + 1 + FW_VERSION_LEN, 0);
+      std::copy(fwVersion_.begin(), fwVersion_.end(), window.begin() + 1);
+      put32(9, static_cast<uint32_t>(fwImage_.size()));
+      return kStatusSuccess;
+    }
+    case kCommandFwStage: {
+      if (!fwOpen_) return fail(kFwErrState);
+      size_t n = std::min(kFwStep, fwImage_.size() - fwDone_);
+      fwCrc_ = fw_crc32(fwCrc_, fwImage_.data() + fwDone_, n);
+      fwDone_ += n;
+      bool finished = fwDone_ == fwImage_.size();
+      if (finished) {
+        fwOpen_ = false;
+        if (fwCrc_ != fwImageCrc_) return fail(kFwErrCrc);
+        fwStaged_ = true;
+      }
+      window[0] = finished ? 1 : 0;
+      put32(1, static_cast<uint32_t>(fwDone_));
+      put32(5, static_cast<uint32_t>(fwImage_.size()));
+      return kStatusSuccess;
+    }
+    case kCommandFwInstall:
+      if (!fwStaged_) return fail(kFwErrState);
+      fwStaged_ = false;
+      fwInstalls_++;
+      fwInstalledVersion_ = fwVersion_;
+      return kStatusSuccess;  // the real firmware restarts into it here
+    default:  // kCommandFwCancel
+      fwOpen_ = fwStaged_ = false;
+      return kStatusSuccess;
+  }
+#else
+  (void)cmd;
+  (void)window;
+  return kStatusNotImplemented;
+#endif
 }
 
 uint8_t ExpansionMock::createSdFile(std::vector<uint8_t>& window) {

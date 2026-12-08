@@ -8,6 +8,7 @@
 extern "C" {
 #include "cmd_history.h"
 #include "pc_exp.h"
+#include "screen.h"
 }
 #endif
 
@@ -44,6 +45,9 @@ struct HistoryMock::Impl {
     hist_ui_render(&ui, line);
     std::memcpy(&w[EXP_SSH_TERM_LINE], line, HIST_WIDTH);
     w[EXP_SSH_TERM_LINE_COUNT]++;
+    // the Screen pane: the line browsed, in full (history_session.c mirror())
+    char text[HIST_TEXT_MAX];
+    screen_edit(text, hist_ui_text(&ui, text), -1);
   }
 };
 
