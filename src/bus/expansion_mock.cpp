@@ -15,6 +15,7 @@
 #include "ble_paths.h"
 #include "fl_store.h"
 #include "fw_update.h"
+#include "gpio_user.h"
 #include "help.h"
 #include "kbd_seq.h"
 #include "keywords.h"
@@ -410,10 +411,19 @@ uint8_t ExpansionMock::dispatchCommand(uint8_t cmd, std::vector<uint8_t>& window
     case kCommandFnSdpos:
     case kCommandFnWfstat:
     case kCommandFnBlmsgs:
+    case kCommandFnGpin:
+    case kCommandFnGpadc:
 #ifdef PC1500_HAVE_EXPANSION_KEYWORDS
       if (window.size() < 2048) return kStatusError;
       kwWindow_ = &window;
       return kw_function(cmd, window.data(), &ExpansionMock::runKeywordCommand, this);
+#else
+      return kStatusNotImplemented;
+#endif
+    case kCommandGpio:
+      // the GP* keywords' pins (2026-12-09) -- the firmware's gpio_user.c
+#ifdef PC1500_HAVE_EXPANSION_KEYWORDS
+      return gpio_user_command(window.data());
 #else
       return kStatusNotImplemented;
 #endif
@@ -434,6 +444,9 @@ uint8_t ExpansionMock::dispatchCommand(uint8_t cmd, std::vector<uint8_t>& window
     case kCommandConfigSet:
       if (window[0] >= kConfigCount) return kStatusError;
       config_[window[0]] = static_cast<uint16_t>((window[1] << 8) | window[2]);
+#ifdef PC1500_HAVE_EXPANSION_KEYWORDS
+      gpio_user_refresh();  // BRIDGEINT/BLDISP may have just taken a GP* pin (monitor.c)
+#endif
       return kStatusSuccess;
     case kCommandStoreErase:
     case kCommandStoreWrite:
@@ -959,6 +972,101 @@ bool ExpansionMock::flFlag(const std::string& key, bool dflt) {
   (void)key;
   return dflt;
 #endif
+}
+
+// The GP* keywords' hardware (2026-12-09): gpio_user.c's callbacks over
+// gpio_, as gpio_user_hw.c's over pico-sdk. On the dongle GP28 is taken
+// under MCONF BRIDGEINT (the default) or BLDISP, and given back pulled up
+// or down as its owner wants.
+void ExpansionMock::gpioReset() {
+  {
+    std::lock_guard<std::mutex> lock(gpioMutex_);
+    gpio_ = {};
+  }
+#ifdef PC1500_HAVE_EXPANSION_KEYWORDS
+  // static: the callbacks below are captureless (C function pointers)
+  static const auto pin = [](void* c, uint8_t g) -> GpioPin& { return static_cast<ExpansionMock*>(c)->gpio_[g % 48]; };
+  static const auto lock = [](void* c) {
+    return std::unique_lock<std::mutex>(static_cast<ExpansionMock*>(c)->gpioMutex_);
+  };
+  gpio_user_hal_t hal = {};
+  hal.ctx = this;
+  hal.input = [](void* c, uint8_t g) {
+    auto l = lock(c);
+    GpioPin& p = pin(c, g);
+    p.output = p.adc = p.pwm = false;
+  };
+  hal.output = [](void* c, uint8_t g, bool level) {
+    auto l = lock(c);
+    GpioPin& p = pin(c, g);
+    p.adc = p.pwm = false;
+    p.output = true;
+    p.level = level;
+  };
+  hal.pull = [](void* c, uint8_t g, uint8_t mode) {
+    auto l = lock(c);
+    pin(c, g).pull = mode;
+  };
+  hal.read = [](void* c, uint8_t g) {
+    auto l = lock(c);
+    const GpioPin& p = pin(c, g);
+    return p.output ? p.level : p.driven ? p.input : p.pull == 1;
+  };
+  hal.adc = [](void* c, uint8_t g, uint8_t) {
+    auto l = lock(c);
+    GpioPin& p = pin(c, g);
+    p.output = p.pwm = false;
+    p.adc = true;
+    p.pull = 0;  // adc_gpio_init
+    return p.adcValue;
+  };
+  hal.pwm = [](void* c, uint8_t g, uint32_t freq, uint16_t duty) {
+    auto l = lock(c);
+    GpioPin& p = pin(c, g);
+    p.output = p.adc = false;
+    p.pwm = true;
+    p.pwmFreq = freq;
+    p.pwmDuty = duty;
+    return true;
+  };
+  hal.pwm_stop = [](void* c, uint8_t g, bool) {
+    auto l = lock(c);
+    GpioPin& p = pin(c, g);
+    p.pwm = false;
+    p.pwmDuty = 0;
+  };
+  hal.taken = [](void* c, uint8_t g) -> const char* {
+    auto* m = static_cast<ExpansionMock*>(c);
+    if (m->isCard() || g != 28) return nullptr;
+    if (m->config_[kConfigBridgeint]) return "BRIDGEINT";
+    if (m->config_[kConfigBldisp]) return "BLDISP";
+    return nullptr;
+  };
+  hal.release = [](void* c, uint8_t g) {
+    auto* m = static_cast<ExpansionMock*>(c);
+    auto l = lock(c);
+    GpioPin& p = pin(c, g);
+    p.output = p.adc = p.pwm = false;
+    p.pull = m->config_[kConfigBridgeint] ? 1 : 2;
+  };
+  gpio_user_init(isCard() ? GPIO_USER_BOARD_CARD : GPIO_USER_BOARD_DONGLE, &hal);
+#endif
+}
+
+ExpansionMock::GpioPin ExpansionMock::gpioPin(uint8_t gpio) const {
+  std::lock_guard<std::mutex> lock(gpioMutex_);
+  return gpio_[gpio % 48];
+}
+
+void ExpansionMock::setGpioInput(uint8_t gpio, bool level) {
+  std::lock_guard<std::mutex> lock(gpioMutex_);
+  gpio_[gpio % 48].driven = true;
+  gpio_[gpio % 48].input = level;
+}
+
+void ExpansionMock::setGpioAdc(uint8_t gpio, uint16_t value) {
+  std::lock_guard<std::mutex> lock(gpioMutex_);
+  gpio_[gpio % 48].adcValue = value;
 }
 
 void ExpansionMock::resetKeywords() {
@@ -2559,6 +2667,7 @@ void ExpansionMock::simulatePowmanWake() {
   // is gone (STAGE RAM after this must put it back -- 2026-10-30).
   kbdLoopInstalled_.store(false, std::memory_order_release);
   romImage_ = romImageBuilt_;
+  gpioReset();  // the restart leaves every pin an input (gpio_user.h)
   reopenAfterPowmanPrepare();
 }
 
@@ -2600,6 +2709,7 @@ ExpansionMock::ExpansionMock() {
   fl_forget();  // fl_store.c's copy is a global: this mock's flash is new
 #endif
   screenReset();  // screen.c's too
+  gpioReset();    // and gpio_user.c's: every pin an input, this mock's HAL
 }
 
 ExpansionMock::~ExpansionMock() {
@@ -2752,6 +2862,7 @@ void ExpansionMock::simulateColdBoot(bool keepStaged) {
   for (int i = 0; i < kMaxSdChannels; i++)
     if (channels_[i].isOpen) closeSdChannelAt(i);
   if (zterm_) zterm_->zt.open = false;  // ZIP's console is in RAM; only a POWMAN wake resumes it
+  gpioReset();  // every GP* pin an input again
 #ifdef PC1500_HAVE_EXPANSION_KEYWORDS
   fl_forget();  // the FL store is read from flash again
 #endif
@@ -2842,8 +2953,17 @@ void ExpansionMock::enterSleep(bool powman) {
     return;
   }
   sleepState_ = SleepState::Dormant;
-  uint16_t delay = config_[kConfigPowmanDelay];
+  uint16_t delay = powmanDelay();
   sleepEventCycles_ = delay == 0xFFFF ? UINT64_MAX : emulatedCycles_ + static_cast<uint64_t>(delay) * 1300000u;
+}
+
+// MCONF POWMANDELAY as this sleep takes it: -1 (DORMANT only) while a GPOUT
+// or GPPULL pin must keep its state (monitor.c, gpio_user.h).
+uint16_t ExpansionMock::powmanDelay() const {
+#ifdef PC1500_HAVE_EXPANSION_KEYWORDS
+  if (gpio_user_holds_pins()) return 0xFFFF;
+#endif
+  return config_[kConfigPowmanDelay];
 }
 
 // The emulation thread, every advanceCycles() -- monitor.c's main loop's
@@ -2852,12 +2972,19 @@ void ExpansionMock::stepSleep() {
   switch (sleepState_) {
     case SleepState::Awake: {
       if (!sleepOn_ || !romStagedVerified_ || commandInFlight()) return;
+#ifdef PC1500_HAVE_EXPANSION_KEYWORDS
+      if (gpio_user_pwm_running()) {  // GPPWM: no sleep at all, as monitor.c
+        sleepRequested_ = false;
+        awaitingFirst_ = false;
+        return;
+      }
+#endif
       uint16_t wait = config_[kConfigSleepWait];
       uint64_t waitCycles = static_cast<uint64_t>(wait) * 1300u;
       if (sleepAfterHistory_ && waitCycles < kHistorySleepWaitCycles) waitCycles = kHistorySleepWaitCycles;
       bool due = sleepRequested_ && wait != 0xFFFF && emulatedCycles_ - sleepRequestedCycles_ >= waitCycles;
       bool stray = awaitingFirst_ && emulatedCycles_ - wokeCycles_ >= kStrayWakeCycles;
-      if (due || stray) enterSleep(config_[kConfigPowmanDelay] == 0);
+      if (due || stray) enterSleep(powmanDelay() == 0);
       return;
     }
     case SleepState::Dormant:

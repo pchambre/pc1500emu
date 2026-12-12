@@ -426,6 +426,7 @@ class ExpansionMock {
   static constexpr uint8_t kCommandConfigSet = 0x31;
   static constexpr int kConfigCount = 15;  // LED, SLEEPWAIT, LOGSIZE, LOGINFO, LOGGEN, (5 unused), AUTOSTAGE, BLKBD, POWMANDELAY, KBDLAYOUT, HISTORY, BRIDGEINT, TIMESYNC, BLDISP, BLDEBUG -- mcu_config.h
   static constexpr int kConfigTimeSync = 12;
+  static constexpr int kConfigBridgeint = 11;  // the dongle's SD bridge INT on GP28 (gpio_user.c: taken)
   static constexpr int kConfigBldisp = 13;  // the screen to a linked peer (screen.c)
   static constexpr int kConfigAutostage = 6;
   static constexpr int kConfigSleepWait = 1;
@@ -510,6 +511,11 @@ class ExpansionMock {
   static constexpr uint8_t kFwErrOpen = 1, kFwErrNotFw = 2, kFwErrBoard = 3, kFwErrRead = 6, kFwErrCrc = 7,
                            kFwErrState = 9;
   static constexpr size_t kFwStep = 16 * 1024;  // monitor.c FW_STEP
+  // The GP* keywords' spare GPIOs (2026-12-09, pc_exp.h EXP_COMMAND_GPIO):
+  // the firmware's gpio_user.c over a simulated pin per GPIO (gpioPin()).
+  static constexpr uint8_t kCommandGpio = 0x95;
+  static constexpr uint8_t kCommandFnGpin = 0x96;   // GPIN(pin)
+  static constexpr uint8_t kCommandFnGpadc = 0x97;  // GPADC(pin)
   static constexpr uint8_t kCommandFnBlmsgs = 0x7C;  // the BLMSGS function's value (2026-10-18)
   static constexpr uint8_t kCommandFnWfstat = 0x66;  // the WFSTAT function's value
   // SSH (2026-10-07): EXP_COMMAND_SSH_OPEN..FORGET, 0x68-0x6F -- ssh_mock.h
@@ -691,6 +697,25 @@ class ExpansionMock {
   int32_t blePlotY() const { return blePaper_.penY(); }
   uint8_t blePlotPen() const { return blePaper_.pen(); }
   void setBlePeerPlots(bool plots) { blePeerPlots_ = plots; }
+  // Test-only: the GP* keywords' pins (2026-12-09). What the firmware set
+  // each GPIO to, and what the outside world puts on it: setGpioInput()
+  // drives an input (undriven, it reads its pull: up 1, else 0), and
+  // setGpioAdc() is what the ADC reads there.
+  struct GpioPin {
+    bool output = false;  // a driven output (GPOUT), at `level`
+    bool level = false;
+    uint8_t pull = 0;     // 0 none, 1 up, 2 down
+    bool adc = false;     // an ADC input (GPADC)
+    bool pwm = false;     // GPPWM running: pwmDuty hundredths of a percent at pwmFreq Hz
+    uint16_t pwmDuty = 0;
+    uint32_t pwmFreq = 0;
+    bool driven = false;  // setGpioInput()
+    bool input = false;
+    uint16_t adcValue = 0;
+  };
+  GpioPin gpioPin(uint8_t gpio) const;
+  void setGpioInput(uint8_t gpio, bool level);
+  void setGpioAdc(uint8_t gpio, uint16_t value);
   // Test-only: an FL store setting as on/off (fl_store.h fl_get_flag()),
   // `dflt` if there's none -- ZIP's ZWRAP.
   bool flFlag(const std::string& key, bool dflt);
@@ -827,6 +852,7 @@ class ExpansionMock {
   void setBoard(Board board) {
     board_ = board;
     cardV_.store(0, std::memory_order_release);
+    gpioReset();  // the board's own spare pins
   }
   Board board() const { return board_; }
   bool isCard() const { return board_ == Board::Card; }
@@ -1107,6 +1133,11 @@ class ExpansionMock {
   // own comments above.
   std::vector<uint8_t> romImage_;
   std::vector<uint8_t> sram_;
+  // The GP* keywords' simulated pins (gpioPin()), written on the command
+  // worker thread; gpioReset() gives gpio_user.c this board's list.
+  void gpioReset();
+  mutable std::mutex gpioMutex_;
+  std::array<GpioPin, 48> gpio_{};
   // The internal card -- see setBoard(). Real SRAM powers up 0xFF.
   Board board_ = Board::Dongle;
   std::atomic<uint8_t> cardV_{0};
@@ -1128,6 +1159,7 @@ class ExpansionMock {
   void reopenAfterPowmanPrepare();
   void stepSleep();
   void enterSleep(bool powman);
+  uint16_t powmanDelay() const;
   bool sleepOn_ = false;
   // The dongle asleep (2026-11-01, PEEK from a program after a sleep):
   // &87DA and &87FF read 253, &8001 229 -- the bus floating, not 0xFF.

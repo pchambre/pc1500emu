@@ -52,6 +52,8 @@ if(EXISTS "${PC1500_EXPANSION_FIRMWARE_DIR}/keywords.c")
     "${PC1500_EXPANSION_FIRMWARE_DIR}/basic_detok.c"
     # the FL store (2026-11-02): FLSET/FLGET/FLRM/FLLS/FLDF, EXP_COMMAND_FL_*
     "${PC1500_EXPANSION_FIRMWARE_DIR}/fl_store.c"
+    # the GP* keywords' spare GPIOs (2026-12-09), over the mock's simulated pins
+    "${PC1500_EXPANSION_FIRMWARE_DIR}/gpio_user.c"
     # ECUPDATE's update file (2026-11-19)
     "${PC1500_EXPANSION_FIRMWARE_DIR}/fw_update.c"
     # the clock's time zones (2026-10-08): MCONF TZ, WFCON's SNTP time

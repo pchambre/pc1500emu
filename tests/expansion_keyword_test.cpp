@@ -25,6 +25,7 @@
 // exits 0) if they're not present at their known location on this machine,
 // matching every other ROM-dependent test here.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -9181,6 +9182,194 @@ void testSdloadBankedSegments() {
   CHECK(d->run("SDLOAD M \"SEGS.BIN\"") == 40);
 }
 
+// The value of C (7910H), a BASIC number: binary (B2H at +4) or decimal
+// (exponent, sign, ten BCD digits).
+static double numberAtC(BleFixture& f) {
+  uint8_t r[8];
+  for (int i = 0; i < 8; i++) r[i] = f.m->bus.readME0(static_cast<uint16_t>(0x7910 + i));
+  if (r[4] == 0xB2) return static_cast<int16_t>((r[5] << 8) | r[6]);
+  double v = 0;
+  int exponent = static_cast<int8_t>(r[0]);
+  for (int i = 0; i < 10; i++) {
+    int d = (i & 1) ? (r[2 + i / 2] & 0x0F) : (r[2 + i / 2] >> 4);
+    v += d * std::pow(10.0, exponent - i);
+  }
+  return (r[1] & 0x80) ? -v : v;
+}
+
+// The GP* keywords (2026-12-09, RP2350/gpio_user.h) on the dongle: GP28 is
+// its one spare pin, taken while MCONF BRIDGEINT (the default) or BLDISP
+// is on. GPOUT, GPIN, GPPULL, GPADC, GPPWM, GPLS through the firmware's
+// gpio_user.c, as the mock's simulated pin sees them; ERROR 19 for a pin
+// not on the list or taken, or a value out of range; ERROR 1 for a string.
+void testGpioKeywords() {
+  auto f = bleFixture("testGpioKeywords");
+  if (!f) return;
+  auto pin = [&]() { return f->mock->gpioPin(28); };
+  CHECK(f->run("GPLS") == 0);
+  CHECK(f->shown(0x8002) == "GP28 TAKEN: BRIDGEINT");
+  CHECK(f->run("GPOUT 28,1") == 19);  // taken
+  CHECK(!pin().output);
+  CHECK(f->run("MCONF BRIDGEINT=0") == 0);
+
+  CHECK(f->run("GPLS") == 0);
+  CHECK(f->shown(0x8002) == "GP28 -- (ADC2)");
+  CHECK(f->run("GPOUT 28,1") == 0);
+  CHECK(pin().output && pin().level);
+  CHECK(f->run("GPOUT 28,0") == 0);
+  CHECK(pin().output && !pin().level);
+  CHECK(f->run("A=7") == 0);
+  CHECK(f->run("GPOUT 20+8,A") == 0);  // expressions; not 0: 1
+  CHECK(pin().output && pin().level);
+  CHECK(f->run("GPLS") == 0);
+  CHECK(f->shown(0x8002) == "GP28 OUT 1");
+  CHECK(f->run("GPOUT 27,1") == 19);  // not on this board's list
+  CHECK(f->run("GPOUT 300,1") == 19);
+  CHECK(f->run("GPOUT 28,\"A\"") == 1);
+  CHECK(f->run("GPOUT 28") == 1);
+  CHECK(f->run("GPOUT") == 1);
+
+  // GPIN: an input now, its level
+  f->mock->setGpioInput(28, true);
+  CHECK(f->run("C=GPIN(28)") == 0);
+  CHECK(numberAtC(*f) == 1);
+  CHECK(!pin().output);
+  f->mock->setGpioInput(28, false);
+  CHECK(f->run("P=28") == 0);
+  CHECK(f->run("C=GPIN(P)+5") == 0);
+  CHECK(numberAtC(*f) == 5);
+  CHECK(f->run("C=GPIN(27)") == 19);
+  CHECK(f->run("GPLS") == 0);
+  CHECK(f->shown(0x8002) == "GP28 IN 0");
+
+  // GPPULL
+  CHECK(f->run("GPPULL 28,1") == 0);
+  CHECK(pin().pull == 1);
+  CHECK(f->run("GPPULL 28,2") == 0);
+  CHECK(pin().pull == 2);
+  CHECK(f->run("GPLS") == 0);
+  CHECK(f->shown(0x8002) == "GP28 IN 0 DOWN");
+  CHECK(f->run("GPPULL 28,3") == 19);
+  CHECK(f->run("GPPULL 28,0") == 0);
+  CHECK(pin().pull == 0);
+
+  // GPADC: 0-4095; the pin's pull off
+  f->mock->setGpioAdc(28, 2048);
+  CHECK(f->run("GPPULL 28,1") == 0);
+  CHECK(f->run("C=GPADC(28)") == 0);
+  CHECK(numberAtC(*f) == 2048);
+  CHECK(pin().adc && pin().pull == 0);
+  f->mock->setGpioAdc(28, 4095);
+  CHECK(f->run("GPLS") == 0);
+  CHECK(f->shown(0x8002) == "GP28 ADC 4095");
+
+  // GPPWM: duty with two decimals, the frequency 1000 by default
+  CHECK(f->run("GPPWM 28,12.5") == 0);
+  CHECK(pin().pwm && pin().pwmDuty == 1250 && pin().pwmFreq == 1000);
+  CHECK(f->run("GPPWM 28,33.333,20000") == 0);
+  CHECK(pin().pwm && pin().pwmDuty == 3333 && pin().pwmFreq == 20000);
+  CHECK(f->run("GPLS") == 0);
+  CHECK(f->shown(0x8002) == "GP28 PWM 33.33% 20000HZ");
+  CHECK(f->run("GPPWM 28,100,100000") == 0);
+  CHECK(pin().pwmDuty == 10000 && pin().pwmFreq == 100000);
+  CHECK(f->run("GPPWM 28,101") == 19);
+  CHECK(f->run("GPPWM 28,-1") == 19);
+  CHECK(f->run("GPPWM 28,50,9") == 19);
+  CHECK(f->run("GPPWM 28,50,100001") == 19);
+  CHECK(f->run("GPPWM 28,\"X\"") == 1);
+  CHECK(pin().pwm && pin().pwmDuty == 10000);  // none of those changed it
+  CHECK(f->run("GPPWM 28,0") == 0);  // off: an input
+  CHECK(!pin().pwm && !pin().output);
+  CHECK(f->run("GPLS") == 0);
+  CHECK(f->shown(0x8002) == "GP28 IN 0");
+
+  // In a program
+  CHECK(f->typeProgram("10 GPOUT 28,1\n20 C=GPIN(28)\n30 END\n"));
+  f->key(pc1500::Key::Mode);  // PRO -> RUN mode
+  CHECK(f->run("RUN") == 0);
+  CHECK(!pin().output);  // GPIN made it an input again
+  CHECK(numberAtC(*f) == 0);
+
+  // MCONF BLDISP=1 takes it back: no longer driven, pulled down for the
+  // screen trigger
+  CHECK(f->run("GPOUT 28,1") == 0);
+  CHECK(f->run("MCONF BLDISP=1") == 0);
+  CHECK(!pin().output && pin().pull == 2);
+  CHECK(f->run("GPLS") == 0);
+  CHECK(f->shown(0x8002) == "GP28 TAKEN: BLDISP");
+  CHECK(f->run("C=GPADC(28)") == 19);
+  CHECK(f->run("MCONF BLDISP=0") == 0);
+}
+
+// The card's five pins: GPIO26 has no ADC; GPIO44/45 share PWM slice 10
+// (channels A and B), so one frequency; 46/47 slice 11.
+void testGpioKeywordsCard() {
+  auto f = bleFixture("testGpioKeywordsCard", 0x4000, 0x2800, false, true);
+  if (!f) return;
+  CHECK(f->run("GPLS") == 0);
+  CHECK(f->shown(0x8002) == "GP26 --");
+  CHECK(f->shown(0x8002 + 30) == "GP44 -- (ADC4)");
+  CHECK(f->run("C=GPADC(26)") == 19);
+  f->mock->setGpioAdc(47, 100);
+  CHECK(f->run("C=GPADC(47)") == 0);
+  CHECK(numberAtC(*f) == 100);
+  CHECK(f->run("GPOUT 28,1") == 19);  // the dongle's pin, not the card's
+  CHECK(f->run("GPOUT 26,1") == 0);
+  CHECK(f->mock->gpioPin(26).output);
+
+  CHECK(f->run("GPPWM 44,50") == 0);
+  CHECK(f->run("GPPWM 45,25,2000") == 19);  // slice 10 runs at 1000 Hz
+  CHECK(!f->mock->gpioPin(45).pwm);
+  CHECK(f->run("GPPWM 45,25,1000") == 0);
+  CHECK(f->mock->gpioPin(45).pwm && f->mock->gpioPin(45).pwmDuty == 2500);
+  CHECK(f->run("GPPWM 44,50,2000") == 19);  // 45 still at 1000
+  CHECK(f->run("GPPWM 45,0") == 0);
+  CHECK(f->run("GPPWM 44,50,2000") == 0);  // alone on the slice now
+  CHECK(f->mock->gpioPin(44).pwmFreq == 2000);
+  CHECK(f->run("GPPWM 46,10,500") == 0);  // slice 11: its own frequency
+  CHECK(f->run("GPLS") == 0);
+  CHECK(f->shown(0x8002 + 30) == "GP44 PWM 50% 2000HZ");
+  CHECK(f->shown(0x8002 + 90) == "GP46 PWM 10% 500HZ");
+  CHECK(f->run("GPPWM 44,0") == 0);
+  CHECK(f->run("GPPWM 46,0") == 0);
+}
+
+// Sleep (2026-12-09): a driven or pulled pin keeps the MCU to DORMANT, even
+// with POWMANDELAY 0 (straight to POWMAN otherwise); a PWM keeps it awake.
+void testGpioSleep() {
+  auto f = bleFixture("testGpioSleep", 0x4000, 0x2800, true);
+  if (!f) return;
+  CHECK(f->run("MCONF BRIDGEINT=0") == 0);
+  sleepOn(*f, 0);
+  idleMs(*f, 200);
+  CHECK(f->mock->asleepNow());
+  int powman = f->mock->powmanCount();
+  CHECK(powman >= 1);
+
+  CHECK(f->run("GPOUT 28,1") == 0);
+  idleMs(*f, 200);
+  CHECK(f->mock->asleepNow());
+  CHECK(f->mock->powmanCount() == powman);  // DORMANT
+  CHECK(f->mock->gpioPin(28).output && f->mock->gpioPin(28).level);  // kept
+
+  CHECK(f->run("GPPWM 28,50") == 0);
+  idleMs(*f, 200);
+  CHECK(!f->mock->asleepNow());  // the PWM runs: awake
+  CHECK(f->mock->gpioPin(28).pwm);
+
+  CHECK(f->run("GPPWM 28,0") == 0);  // an input, no pull: nothing to keep
+  idleMs(*f, 200);
+  CHECK(f->mock->asleepNow());
+  CHECK(f->mock->powmanCount() > powman);
+
+  CHECK(f->run("GPPULL 28,1") == 0);  // a pull: DORMANT again
+  powman = f->mock->powmanCount();
+  idleMs(*f, 200);
+  CHECK(f->mock->asleepNow());
+  CHECK(f->mock->powmanCount() == powman);
+  CHECK(f->run("GPPULL 28,0") == 0);
+}
+
 int main(int argc, char** argv) {
   // expansion_keyword_test [part of a test's name]: only the tests whose
   // names contain it (the whole suite takes about 11 minutes).
@@ -9238,6 +9427,9 @@ int main(int argc, char** argv) {
   RUN(testExternalKeyboardDriver);
   RUN(testCommandHistory);
   RUN(testHelp);
+  RUN(testGpioKeywords);
+  RUN(testGpioKeywordsCard);
+  RUN(testGpioSleep);
   RUN(testEcupdate);
   RUN(testStsaveAllBanks);
   RUN(testHistoryStageSleep);
