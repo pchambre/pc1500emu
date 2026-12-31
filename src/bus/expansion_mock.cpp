@@ -12,6 +12,7 @@
 
 #ifdef PC1500_HAVE_EXPANSION_KEYWORDS
 #include "basic_xlate.h"
+#include "ce158_file.h"
 #include "ble_paths.h"
 #include "fl_store.h"
 #include "fw_update.h"
@@ -227,7 +228,18 @@ uint8_t ExpansionMock::dispatchCommand(uint8_t cmd, std::vector<uint8_t>& window
       return writeToSdFile(window);
     }
     case kCommandReadFromSdFile: {
-      uint8_t status = readFromSdFile(window);
+      // ce158_file (2026-12-30) ends a CE-158 file's bytes at its length
+      struct Raw {
+        ExpansionMock* mock;
+        std::vector<uint8_t>* window;
+      } raw{this, &window};
+      uint8_t status = ce158_load_read(
+          window.data(), window.data() + kLengthPortOffset,
+          [](void* ctx) {
+            auto* r = static_cast<Raw*>(ctx);
+            return r->mock->readFromSdFile(*r->window);
+          },
+          &raw);
       if (status == kStatusSuccess && basic_xlate_mode() == BASIC_XLATE_LOAD) {
         uint16_t n = static_cast<uint16_t>(window[kLengthPortOffset] << 8 | window[kLengthPortOffset + 1]);
         n = basic_xlate_read(window.data(), n);
@@ -236,14 +248,17 @@ uint8_t ExpansionMock::dispatchCommand(uint8_t cmd, std::vector<uint8_t>& window
       }
       return status;
     }
-    case kCommandCloseSdFile:
+    case kCommandCloseSdFile: {
+      const bool whole = ce158_load_end();  // false: a CE-158 file shorter than its header says
       if (basic_xlate_flush(window.data())) {
         window[kLengthPortOffset] = 0;
         window[kLengthPortOffset + 1] = 1;
         writeToSdFile(window);
       }
       basic_xlate_end();
-      return closeSdFile(window);
+      const uint8_t status = closeSdFile(window);
+      return whole ? status : kStatusError;
+    }
 #else
     case kCommandWriteToSdFile:
       return writeToSdFile(window);

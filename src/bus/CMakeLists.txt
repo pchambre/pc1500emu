@@ -31,6 +31,8 @@ if(EXISTS "${PC1500_EXPANSION_FIRMWARE_DIR}/keywords.c")
     "${PC1500_EXPANSION_FIRMWARE_DIR}/plotter.c"
     # a BASIC program's CE-150 codes, as it's saved and loaded (2026-10-01)
     "${PC1500_EXPANSION_FIRMWARE_DIR}/basic_xlate.c"
+    # program files in the CE-158's format (2026-12-30)
+    "${PC1500_EXPANSION_FIRMWARE_DIR}/ce158_file.c"
     "${PC1500_EXPANSION_FIRMWARE_DIR}/plot_text.c"
     "${PC1500_EXPANSION_FIRMWARE_DIR}/hershey_simplex.c"
     # the external keyboard's key sequencer (2026-10-04)

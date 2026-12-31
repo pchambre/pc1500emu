@@ -7,8 +7,12 @@ per this project's own convention (not just milestones).
 ## [Unreleased]
 
 ### Added
+- Program files in the CE-158's format, as the firmware now writes and
+  reads them (`ce158_file.c`, compiled in): SDSAVE, SDLOAD, BLSAVE, BLLOAD,
+  BLPUT and BLGET. `fileKind()` goes by its header. `testCe158Files`
+  (`CE158_SAMPLES=<folder>` loads real files too).
 - VS Code extension: Assemble to BIN also writes `card/<NAME>.BIN` for
-  SDLOAD M, in the CE-158's format.
+  SDLOAD M, in that format.
 - VS Code extension: `lh5801.buildCStart`, how a C program ends (`call` or
   `jump`: `build-lh5801.sh --start=`).
 

@@ -89,6 +89,34 @@ constexpr uint16_t kIdleAddr = 0xE2AA;
 // known_symbols.cpp. Shared by every ERROR-raising test below.
 constexpr uint16_t kErlAbs = 0x789B;
 
+// A file in the CE-158's format (2026-12-30, the firmware's ce158_file.h).
+std::vector<uint8_t> ce158File(uint8_t type, const std::string& name, uint16_t load, uint16_t last,
+                               const std::vector<uint8_t>& bytes) {
+  std::vector<uint8_t> f(27, 0);
+  f[0] = 0x01;
+  f[1] = type;
+  std::copy_n("COM", 3, f.begin() + 2);
+  std::copy(name.begin(), name.end(), f.begin() + 5);
+  const size_t n = bytes.size() - 1;
+  const uint16_t words[3] = {load, static_cast<uint16_t>(n), last};
+  for (int i = 0; i < 3; i++) {
+    f[0x15 + 2 * i] = static_cast<uint8_t>(words[i] >> 8);
+    f[0x16 + 2 * i] = static_cast<uint8_t>(words[i]);
+  }
+  f.insert(f.end(), bytes.begin(), bytes.end());
+  return f;
+}
+
+// The BASIC program in one, its FFH back at the end; empty if it isn't one
+// or its length is wrong.
+std::vector<uint8_t> ce158Program(const std::vector<uint8_t>& f) {
+  if (f.size() <= 27 || f[0] != 0x01 || f[1] != 0x40 || f[2] != 'C' || f[3] != 'O' || f[4] != 'M') return {};
+  if (static_cast<size_t>(f[0x17] << 8 | f[0x18]) + 1 != f.size() - 27) return {};
+  std::vector<uint8_t> p(f.begin() + 27, f.end());
+  p.push_back(0xFF);
+  return p;
+}
+
 std::vector<uint8_t> readFile(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
   if (!f) return {};
@@ -1240,7 +1268,7 @@ void testSdsaveBasicRoundTrip() {
   CHECK(waitForIdle(*m));
 
   std::vector<uint8_t> onDisk = readFile((sdDir / "OUT.BAS").string());
-  CHECK(onDisk == savedProgram);
+  CHECK(ce158Program(onDisk) == savedProgram);
 
   tapKey(*m, pc1500::Key::Cl);
   typeText(*m, "NEW0");
@@ -1319,7 +1347,7 @@ void testSdsaveSdloadWidenedChunkRoundTrip() {
   CHECK(waitForIdle(*m));
 
   std::vector<uint8_t> onDisk = readFile((sdDir / "BIG.BAS").string());
-  CHECK(onDisk == savedProgram);
+  CHECK(ce158Program(onDisk) == savedProgram);
 
   tapKey(*m, pc1500::Key::Cl);
   typeText(*m, "NEW0");
@@ -1424,7 +1452,7 @@ void testSdsaveOverwritePromptYOverwrites() {
   CHECK(waitForIdle(*m));
 
   std::vector<uint8_t> onDisk = readFile(targetPath.string());
-  CHECK(onDisk == savedProgram);
+  CHECK(ce158Program(onDisk) == savedProgram);
   CHECK(onDisk != kOriginal);
 }
 
@@ -1472,7 +1500,7 @@ void testSdsaveDashYSkipsPrompt() {
   CHECK(waitForIdle(*m));  // no prompt -- a single Enter must be enough
 
   std::vector<uint8_t> onDisk = readFile(targetPath.string());
-  CHECK(onDisk == savedProgram);
+  CHECK(ce158Program(onDisk) == savedProgram);
   CHECK(onDisk != kOriginal);
 }
 
@@ -1583,12 +1611,7 @@ void testSdsaveMCallAddressRoundTrip() {
   CHECK(waitForIdle(*m));
 
   std::vector<uint8_t> onDisk = readFile((sdDir / "CALLME.BIN").string());
-  CHECK(onDisk.size() == 4 + kRoutine.size());
-  if (onDisk.size() == 4 + kRoutine.size()) {
-    CHECK(onDisk[0] == (kRoutineAddr >> 8) && onDisk[1] == (kRoutineAddr & 0xFF));
-    CHECK(onDisk[2] == (kRoutineAddr >> 8) && onDisk[3] == (kRoutineAddr & 0xFF));
-    CHECK(std::equal(kRoutine.begin(), kRoutine.end(), onDisk.begin() + 4));
-  }
+  CHECK(onDisk == ce158File(0x42, "CALLME", kRoutineAddr, kRoutineAddr, kRoutine));
 
   // Clear both the routine's own RAM and the sentinel it writes, so the
   // post-load state can only match if SDLOAD M genuinely reloaded and
@@ -4336,7 +4359,8 @@ static std::unique_ptr<BleFixture> bleFixture(const char* testName, size_t extRa
   const std::string kExpRomPath = kRomDir + "/rom_8800.bin";
   std::vector<uint8_t> rom = readFile(kRomPath);
   std::vector<uint8_t> expRom = readFile(kExpRomPath);
-  if (rom.size() == 0x4004) rom.erase(rom.begin(), rom.begin() + 4);  // SDSAVE M's header
+  if (rom.size() == 0x4004) rom.erase(rom.begin(), rom.begin() + 4);    // an old SDSAVE M's header
+  if (rom.size() == 0x401B) rom.erase(rom.begin(), rom.begin() + 27);  // SDSAVE M's
   if (rom.empty() || expRom.empty()) {
     std::printf("SKIP: %s -- ROM1.BIN and/or rom_8800.bin not found.\n", testName);
     return nullptr;
@@ -4687,7 +4711,7 @@ void testBleSaveLoad() {
   CHECK(f->typeProgram("10 PRINT 1\n20 END\n"));
   std::vector<uint8_t> original = f->program();
   CHECK(f->run("BLSAVE \"T\"") == 0);
-  CHECK(f->mock->bleFiles()["T"] == original);
+  CHECK(ce158Program(f->mock->bleFiles()["T"]) == original);
 
   CHECK(f->run("NEW") == 0);
   CHECK(f->run("BLLOAD \"T\"") == 0);
@@ -4698,17 +4722,16 @@ void testBleSaveLoad() {
   CHECK(f->run("BLSAVE \"T\"") == 0);
   CHECK(f->shown() == "FILE EXISTS. OVERWRITE Y/N");
   f->key(pc1500::Key::N);
-  CHECK(f->mock->bleFiles()["T"] == original);
+  CHECK(ce158Program(f->mock->bleFiles()["T"]) == original);
   CHECK(f->run("BLSAVE \"T\"") == 0);
   f->key(pc1500::Key::Y);
-  CHECK(f->mock->bleFiles()["T"] == changed);
+  CHECK(ce158Program(f->mock->bleFiles()["T"]) == changed);
   CHECK(f->run("BLSAVE \"T\",-Y") == 0);
-  CHECK(f->mock->bleFiles()["T"] == changed);
+  CHECK(ce158Program(f->mock->bleFiles()["T"]) == changed);
 
   CHECK(f->run("POKE &4400,1,2,3,4") == 0);
   CHECK(f->run("BLSAVE M \"MC\",&4400,&4403,&4401") == 0);
-  const std::vector<uint8_t> mExpected = {0x44, 0x00, 0x44, 0x01, 1, 2, 3, 4};
-  CHECK(f->mock->bleFiles()["MC"] == mExpected);
+  CHECK(f->mock->bleFiles()["MC"] == ce158File(0x42, "MC", 0x4400, 0x4401, {1, 2, 3, 4}));
   CHECK(f->run("POKE &4400,0,0,0,0") == 0);
   f->mock->bleFiles()["MC"] = {0x44, 0x00, 0x00, 0x00, 5, 6, 7, 8};  // no CALL
   CHECK(f->run("BLLOAD M \"MC\"") == 0);
@@ -4724,6 +4747,184 @@ void testBleSaveLoad() {
   f->key(pc1500::Key::Ent);
   f->mock->setBleLinkDropAfter(4);
   CHECK(f->run("BLLOAD \"T\"") == 40);
+}
+
+// The CE-158's file format (2026-12-30, ce158_file.h). Its samples are from
+// a CE-158 user: SETDEV CO and CSAVE on the PC-1500.
+void testCe158Files() {
+  auto f = bleFixture("testCe158Files");
+  if (!f) return;
+  pc1500::Bus& bus = f->m->bus;
+  auto write = [&](const char* name, const std::vector<uint8_t>& b) {
+    std::ofstream out(f->sdDir / name, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+  };
+  auto onCard = [&](const char* name) { return readFile((f->sdDir / name).string()); };
+  auto at4400 = [&](std::vector<uint8_t> want) {
+    for (size_t i = 0; i < want.size(); i++)
+      if (bus.readME0(static_cast<uint16_t>(0x4400 + i)) != want[i]) return false;
+    return true;
+  };
+  auto clear = [&]() {
+    for (uint16_t a = 0x4400; a < 0x4480; a++) bus.writeME0(a, 0xEE);
+  };
+  const std::vector<uint8_t> hello = {
+      0x01, 0x40, 0x43, 0x4F, 0x4D, 0x48, 0x45, 0x4C, 0x4C, 0x4F, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC5, 0x00, 0x24, 0x00, 0xEA, 0x00,
+      0x0A, 0x1A, 0xF0, 0x97, 0x22, 0x48, 0x45, 0x4C, 0x4C, 0x4F, 0x20, 0x46, 0x52, 0x4F,
+      0x4D, 0x20, 0x54, 0x48, 0x45, 0x20, 0x43, 0x45, 0x2D, 0x31, 0x35, 0x38, 0x22, 0x0D,
+      0x00, 0x14, 0x05, 0xF1, 0x92, 0x31, 0x30, 0x0D};
+  const std::vector<uint8_t> helloProgram = ce158Program(hello);
+  CHECK(!helloProgram.empty());
+
+  // BASIC: SDLOAD, SDLOAD M and the file's old format all give the program
+  write("HELLO.BAS", hello);
+  CHECK(f->run("NEW") == 0);
+  CHECK(f->run("SDLOAD \"HELLO.BAS\"") == 0);
+  CHECK(f->program() == helloProgram);
+  CHECK(f->run("NEW") == 0);
+  CHECK(f->run("SDLOAD M \"HELLO.BAS\"") == 0);
+  CHECK(f->program() == helloProgram);
+  // ...saved again it's the same file, but for this machine's addresses
+  CHECK(f->run("SDSAVE \"HELLO2.BAS\"") == 0);
+  std::vector<uint8_t> again = onCard("HELLO2.BAS");
+  CHECK(again.size() == hello.size());
+  CHECK(ce158Program(again) == helloProgram);
+  CHECK(again.size() > 27 && again[0x17] == hello[0x17] && again[0x18] == hello[0x18]);
+  const unsigned from = again[0x15] << 8 | again[0x16], to = again[0x19] << 8 | again[0x1A];
+  CHECK(from == (bus.readME0(0x7865) << 8 | bus.readME0(0x7866)));
+  CHECK(to == from + hello.size() - 27);
+  CHECK(std::string(again.begin() + 5, again.begin() + 12) == std::string("HELLO2\0", 7));
+  // the old format still loads
+  write("OLD.BAS", helloProgram);
+  CHECK(f->run("NEW") == 0);
+  CHECK(f->run("SDLOAD \"OLD.BAS\"") == 0);
+  CHECK(f->program() == helloProgram);
+
+  // machine code: to its address, CALLed at its start; FFFFH or 0 no CALL
+  const std::vector<uint8_t> code = {0xB5, 0xAB, 0xAE, 0x44, 0x40, 0x9A};  // LDI A,AB; STA (4440); RTN
+  write("C.BIN", ce158File(0x42, "C", 0x4400, 0x4400, code));
+  write("N.BIN", ce158File(0x42, "N", 0x4400, 0xFFFF, code));
+  write("Z.BIN", ce158File(0x42, "Z", 0x4400, 0, code));
+  for (const char* line : {"SDLOAD \"C.BIN\"", "SDLOAD M \"C.BIN\""}) {
+    clear();
+    CHECK(f->run(line) == 0);
+    CHECK(at4400(code) && bus.readME0(0x4406) == 0xEE && bus.readME0(0x4440) == 0xAB);
+  }
+  for (const char* line : {"SDLOAD M \"N.BIN\"", "SDLOAD M \"Z.BIN\"", "SDLOAD \"N.BIN\""}) {
+    clear();
+    CHECK(f->run(line) == 0);
+    CHECK(at4400(code) && bus.readME0(0x4406) == 0xEE && bus.readME0(0x4440) == 0xEE);
+  }
+  // to an address given: the bytes, no header, no CALL
+  clear();
+  CHECK(f->run("SDLOAD M \"C.BIN\",&4410") == 0);
+  CHECK(bus.readME0(0x440F) == 0xEE && bus.readME0(0x4410) == 0xB5 && bus.readME0(0x4415) == 0x9A);
+  CHECK(bus.readME0(0x4416) == 0xEE && bus.readME0(0x4440) == 0xEE);
+  CHECK(f->program() == helloProgram);
+
+  // SDSAVE M: FFFFH with no CALL address, and past one transfer's size
+  clear();
+  CHECK(f->run("SDSAVE M \"S.BIN\",&4400,&4403") == 0);
+  CHECK(onCard("S.BIN") == ce158File(0x42, "S", 0x4400, 0xFFFF, {0xEE, 0xEE, 0xEE, 0xEE}));
+  CHECK(f->run("SDSAVE M \"ROM.BIN\",&C000,&FFFF") == 0);
+  std::vector<uint8_t> romFile = onCard("ROM.BIN");
+  CHECK(romFile.size() == 0x4000 + 27);
+  bool same = romFile.size() == 0x4000 + 27;
+  for (unsigned i = 0; same && i < 0x4000; i++) same = romFile[27 + i] == bus.readME0(static_cast<uint16_t>(0xC000 + i));
+  CHECK(same);
+  std::vector<uint8_t> big;
+  for (unsigned i = 0; i < 5000; i++) big.push_back(static_cast<uint8_t>(i * 7 + (i >> 8)));
+  write("BIG.BIN", ce158File(0x42, "BIG", 0x2000, 0xFFFF, big));
+  CHECK(f->run("SDLOAD M \"BIG.BIN\"") == 0);
+  same = true;
+  for (unsigned i = 0; i < big.size(); i++) same = same && bus.readME0(static_cast<uint16_t>(0x2000 + i)) == big[i];
+  CHECK(same);
+
+  // bytes after the length are left; a file short of it, reserve memory and
+  // variables are ERROR 40, the program as it was
+  std::vector<uint8_t> more = hello;
+  more.insert(more.end(), 3000, 0x1A);
+  write("MORE.BAS", more);
+  CHECK(f->run("NEW") == 0);
+  CHECK(f->run("SDLOAD \"MORE.BAS\"") == 0);
+  CHECK(f->program() == helloProgram);
+  write("SHORT.BAS", std::vector<uint8_t>(hello.begin(), hello.end() - 5));
+  CHECK(f->run("SDLOAD \"SHORT.BAS\"") == 40);
+  CHECK(f->program() == helloProgram);
+  clear();
+  std::vector<uint8_t> shortM = ce158File(0x42, "X", 0x4400, 0x4400, code);
+  shortM.pop_back();
+  write("SHORTM.BIN", shortM);
+  CHECK(f->run("SDLOAD \"SHORTM.BIN\"") == 40);
+  CHECK(at4400({0xEE, 0xEE}));
+  CHECK(f->run("SDLOAD M \"SHORTM.BIN\"") == 40);
+  CHECK(bus.readME0(0x4440) == 0xEE);  // not CALLed
+  for (uint8_t type : {uint8_t{0x41}, uint8_t{0x48}}) {
+    write("T.BIN", ce158File(type, "T", 0x4400, 0x4400, code));
+    clear();
+    CHECK(f->run("SDLOAD \"T.BIN\"") == 40);
+    CHECK(f->run("SDLOAD M \"T.BIN\"") == 40);
+    CHECK(at4400({0xEE, 0xEE}));
+  }
+  CHECK(f->program() == helloProgram);
+  CHECK(f->run("SDLOAD \"HELLO.BAS\"") == 0);  // and loading still works after them
+
+  // CE158_SAMPLES=<folder>: real files, each loaded and, if BASIC, saved again
+  if (const char* dir = std::getenv("CE158_SAMPLES")) {
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      const std::string name = entry.path().filename().string();
+      const std::vector<uint8_t> file = readFile(entry.path().string());
+      write(name.c_str(), file);
+      CHECK(f->run("NEW") == 0);
+      const int erl = f->run("SDLOAD \"" + name + "\"");
+      std::string what;
+      if (file[1] == 0x40) {
+        std::string error;
+        pc1500::basic::detokenizeBasicProgram(f->program(), &what, &error);
+        CHECK(f->program().size() == ce158Program(file).size());  // (CE-150 codes are this module's now)
+        CHECK(f->run("SDSAVE \"AGAIN.BAS\",-Y") == 0);
+        CHECK(ce158Program(onCard("AGAIN.BAS")) == ce158Program(file));
+      } else {
+        size_t same = 0;
+        for (size_t i = 27; i < file.size(); i++)
+          same += bus.readME0(static_cast<uint16_t>((file[0x15] << 8 | file[0x16]) + i - 27)) == file[i];
+        what += std::to_string(same) + " of " + std::to_string(file.size() - 27) + " bytes there\n";
+      }
+      std::printf("  %s: ERL %d\n%s", name.c_str(), erl, what.c_str());
+    }
+    CHECK(f->run("NEW") == 0);
+    CHECK(f->run("SDLOAD \"HELLO.BAS\"") == 0);
+  }
+
+  // over BLE: by the header, whatever kind the peer says
+  f->connect();
+  auto& files = f->mock->bleFiles();
+  files["H"] = hello;
+  files["C"] = ce158File(0x42, "C", 0x4400, 0x4400, code);
+  files["MORE"] = more;
+  for (bool unknown : {false, true}) {
+    f->mock->setBleKindUnknown(unknown);
+    CHECK(f->run("NEW") == 0);
+    CHECK(f->run("BLLOAD \"H\"") == 0);
+    CHECK(f->program() == helloProgram);
+    clear();
+    CHECK(f->run("BLLOAD \"C\"") == 0);
+    CHECK(at4400(code) && bus.readME0(0x4440) == 0xAB);
+    CHECK(f->program() == helloProgram);
+  }
+  f->mock->setBleKindUnknown(false);
+  CHECK(f->run("NEW") == 0);
+  CHECK(f->run("BLLOAD M \"MORE\"") == 0);
+  CHECK(f->program() == helloProgram);
+  CHECK(f->run("NEW") == 0);
+  f->mock->bleOfferToUs(1, "", hello);  // a peer that doesn't know the format
+  CHECK(f->run("BLGET") == 0);
+  CHECK(f->program() == helloProgram);
+  clear();
+  f->mock->bleOfferToUs(1, "", files["C"]);
+  CHECK(f->run("BLGET") == 0);
+  CHECK(at4400(code) && bus.readME0(0x4440) == 0xAB);
 }
 
 // SDLOAD/BLLOAD without M (2026-11-16): the file says what it is. On the
@@ -4842,7 +5043,7 @@ void testBleFolders() {
 
   // past 8.3, relative to the server's current directory
   CHECK(f->run("BLSAVE \"LONGNAME.BASIC\"") == 0);
-  CHECK(files["GAMES/LONGNAME.BASIC"] == original);
+  CHECK(ce158Program(files["GAMES/LONGNAME.BASIC"]) == original);
   CHECK(f->run("BLCD \"/\"") == 0);
   CHECK(f->run("NEW") == 0);
   CHECK(f->run("BLLOAD \"GAMES/LONGNAME.BASIC\"") == 0);
@@ -4853,7 +5054,7 @@ void testBleFolders() {
   CHECK(f->run("BLSAVE") == 0);
   CHECK(f->shown() == "FILE EXISTS. OVERWRITE Y/N");
   f->key(pc1500::Key::Y);
-  CHECK(files["GAMES/LONGNAME.BASIC"] == changed);
+  CHECK(ce158Program(files["GAMES/LONGNAME.BASIC"]) == changed);
   CHECK(files.count("LONGNAME.BASIC") == 0);
 
   // BLLS: directories first, then files, a page at a time
@@ -4957,14 +5158,14 @@ void testSdsaveBareSavesAsLastLoaded() {
   CHECK(f->run("SDSAVE") == 0);
   CHECK(f->shown() == "FILE EXISTS. OVERWRITE Y/N");
   f->key(pc1500::Key::Y);
-  CHECK(onCard("SUB/P.BAS") == changed);
+  CHECK(ce158Program(onCard("SUB/P.BAS")) == changed);
   CHECK(!fs::exists(f->sdDir / "P.BAS"));
 
   CHECK(f->typeProgram("30 END\n"));
   CHECK(f->run("SDSAVE") == 0);
   CHECK(f->shown() == "FILE EXISTS. OVERWRITE Y/N");
   f->key(pc1500::Key::N);
-  CHECK(onCard("SUB/P.BAS") == changed);  // N leaves it
+  CHECK(ce158Program(onCard("SUB/P.BAS")) == changed);  // N leaves it
 
   CHECK(f->run("BLSAVE") == 1);  // BLSAVE still needs a name
 }
@@ -6567,14 +6768,14 @@ void testBlePutToPeer() {
   CHECK(f->run("BLPUT") == 0);
   CHECK(f->mock->bleReceived().kind == 0);
   CHECK(f->mock->bleReceived().name.empty());
-  CHECK(f->mock->bleReceived().data == program);
+  CHECK(ce158Program(f->mock->bleReceived().data) == program);
 
   CHECK(f->run("POKE &4400,1,2,3,4") == 0);
   f->mock->setBlePeerAnswer(true, 1);
   CHECK(f->run("BLPUT M &4400,&4403,&4401") == 0);
-  const std::vector<uint8_t> mExpected = {0x44, 0x00, 0x44, 0x01, 1, 2, 3, 4};
+  const std::vector<uint8_t> mExpected = ce158File(0x42, "", 0x4400, 0x4401, {1, 2, 3, 4});
   CHECK(f->mock->bleReceived().kind == 1);
-  CHECK(f->mock->bleReceived().size == 8);
+  CHECK(f->mock->bleReceived().size == mExpected.size());
   CHECK(f->mock->bleReceived().data == mExpected);
 
   std::vector<uint8_t> file = testBytes(13000);  // several 1K pieces, and 4K steps (2026-11-18)
@@ -7083,7 +7284,7 @@ void testCe150CodesSaveLoadAndHandOver() {
   CHECK(f->program() == ours);  // no CE-150: this module's codes again
   f->connect();
   CHECK(f->run("BLSAVE \"Q.BAS\"") == 0);
-  CHECK(f->mock->bleFiles()["Q.BAS"] == file);
+  CHECK(ce158Program(f->mock->bleFiles()["Q.BAS"]) == ce158Program(file));
   CHECK(f->run("NEW") == 0);
   CHECK(f->run("BLLOAD \"Q.BAS\"") == 0);
   CHECK(f->program() == ours);
@@ -8418,7 +8619,8 @@ void testExternalKeyboardOldRom() {
   std::vector<uint8_t> rom = readFile(kRomPath);
   std::vector<uint8_t> expRom = readFile(kExpRomDir + "rom_8800.bin");
   std::vector<uint8_t> romBin = readFile(kExpRomDir + "rom.bin");
-  if (rom.size() == 0x4004) rom.erase(rom.begin(), rom.begin() + 4);  // SDSAVE M's header
+  if (rom.size() == 0x4004) rom.erase(rom.begin(), rom.begin() + 4);    // an old SDSAVE M's header
+  if (rom.size() == 0x401B) rom.erase(rom.begin(), rom.begin() + 27);  // SDSAVE M's
   if (rom.size() != 0x4000 || expRom.empty() || romBin.size() < 0x800) {
     std::printf("SKIP: testExternalKeyboardOldRom -- S1500ROM.BIN, rom_8800.bin and/or rom.bin not found.\n");
     return;
@@ -8528,7 +8730,7 @@ void testBlkeyLoadSaveTranslation() {
   CHECK(tokens(typed, 0xF1, 0x5C) == 1 && tokens(typed, 0xE1, 0x53) == 1);
 
   run("SDSAVE \"K.BAS\"");  // BLKBD=0, and still INKEY$ for both
-  std::vector<uint8_t> saved = readFile((sdDir / "K.BAS").string());
+  std::vector<uint8_t> saved = ce158Program(readFile((sdDir / "K.BAS").string()));
   CHECK(tokens(saved, 0xF1, 0x5C) == 2 && tokens(saved, 0xE1, 0x53) == 0);
 
   run("NEW0");
@@ -8545,7 +8747,7 @@ void testBlkeyLoadSaveTranslation() {
   CHECK(text.find("\"INKEY$\"") != std::string::npos);
 
   run("SDSAVE \"K2.BAS\"");  // and back
-  CHECK(readFile((sdDir / "K2.BAS").string()) == saved);
+  CHECK(ce158Program(readFile((sdDir / "K2.BAS").string())) == saved);
 }
 
 // BLKEY$ (2026-10-06) reads either keyboard: the external one's key (with the
@@ -9485,6 +9687,7 @@ int main(int argc, char** argv) {
   RUN(testBleListBreak);
   RUN(testBleSaveLoad);
   RUN(testLoadWithoutMLooksAtFile);
+  RUN(testCe158Files);
   RUN(testBleFolders);
   RUN(testBlePaperAndDebug);
   RUN(testMlogmsgLogsLiteralAndStringVariable);

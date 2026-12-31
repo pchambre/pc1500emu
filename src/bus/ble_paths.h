@@ -47,9 +47,11 @@ inline std::string joinHostPath(const std::vector<std::string>& names) {
 // A file's kind for FILE_GET's FILE_PUT (2026-11-16, BLE_PROTOCOL.md
 // "Files"): 0 (BASIC) when all of it is BASIC's line layout -- [number
 // hi][lo][length][length bytes, the last CR], numbers above 0 and rising,
-// then FF as its last byte -- or it's empty; else 1 (M). As the firmware's
-// keywords.c file_is_basic() and the app's fileKind().
+// then FF as its last byte -- or it's empty; else 1 (M). A file in the
+// CE-158's format is what its header says (2026-12-30, ce158_file.h): type
+// 40H is BASIC. As the firmware's keywords.c and the app's fileKind().
 inline uint8_t fileKind(const std::vector<uint8_t>& b) {
+  if (b.size() >= 27 && b[0] == 0x01 && b[2] == 'C' && b[3] == 'O' && b[4] == 'M') return b[1] == 0x40 ? 0 : 1;
   size_t i = 0;
   unsigned prev = 0;
   while (i < b.size()) {
