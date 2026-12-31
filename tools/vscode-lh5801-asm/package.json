@@ -141,6 +141,16 @@
           "default": "",
           "description": "Command to run build-lh5801.sh (sdcc-pc1500's support/scripts/build-lh5801.sh), used by 'LH5801: Build C to BIN'. This is a bash script: on Windows it always needs the 'wsl ...' form (e.g. 'wsl /mnt/c/path/to/sdcc-pc1500/sdcc/support/scripts/build-lh5801.sh' -- there's no native sdcc.exe build, so this is WSL-only regardless of whether sdasCommand/linkCommand/makebinCommand above are native); on Linux/Mac, a plain path (e.g. '/home/you/sdcc-pc1500/sdcc/support/scripts/build-lh5801.sh', already executable) or 'bash <path>' works directly, no prefix."
         },
+        "lh5801.buildCStart": {
+          "type": "string",
+          "enum": ["call", "jump"],
+          "default": "call",
+          "enumDescriptions": [
+            "The program returns to whatever CALLed it (CALL, SDLOAD M). A BASIC program that starts it carries on.",
+            "The program ends at BASIC's prompt. Needed to start by itself from a CE-150's or CE-158's CLOAD M, which jumps to it and leaves nothing to return to. It can still be CALLed, but a BASIC program that does so ends there."
+          ],
+          "description": "How a C program is started, and so how it ends when main() returns or it calls exit(): build-lh5801.sh's --start option, used by 'LH5801: Build C to BIN' (and by Run and Debug on a .c file)."
+        },
         "lh5801.emulatorPath": {
           "type": "string",
           "default": "${workspaceFolder}/build/src/host/RelWithDebInfo/pc1500emu.exe",

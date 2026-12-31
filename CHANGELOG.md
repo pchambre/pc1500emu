@@ -4,6 +4,18 @@ All notable changes to this project are documented here. Versions follow
 `CMakeLists.txt`'s `project(pc1500emu VERSION ...)`, bumped on every push
 per this project's own convention (not just milestones).
 
+## [Unreleased]
+
+### Added
+- VS Code extension: Assemble to BIN also writes `card/<NAME>.BIN` for
+  SDLOAD M, in the CE-158's format.
+- VS Code extension: `lh5801.buildCStart`, how a C program ends (`call` or
+  `jump`: `build-lh5801.sh --start=`).
+
+### Fixed
+- VS Code extension: Build C to BIN couldn't read `build-lh5801.sh`'s
+  current output.
+
 ## [1.9.0] - 2026-11-16
 
 ### Added

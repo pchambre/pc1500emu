@@ -5,7 +5,8 @@
 //   - Disassemble to ASM   -- run pc1500disasm on a ROM/BIN file.
 //   - Convert TASM to SDAS -- run pc1500disasm --mode convert on a
 //                             hand-written TASM (tasm5801.tab) .asm file.
-//   - Assemble to BIN      -- run sdaslh5801 + sdld + makebin on a .asm file.
+//   - Assemble to BIN      -- run sdaslh5801 + sdld + makebin on a .asm file;
+//                             also writes card/<NAME>.BIN, for SDLOAD M.
 //   - Build C to BIN       -- run sdcc-pc1500's build-lh5801.sh on a .c file.
 //   - Run in pc1500emu     -- load an assembled/built program into a (possibly
 //                             freshly-launched) pc1500emu instance and run it.
@@ -256,8 +257,31 @@ async function assembleAsm(inputUri) {
       throw new Error(msg);
     }
 
-    return { binPath, lstPath: fs.existsSync(lstPath) ? lstPath : undefined, loadAddressHex };
+    const cardPath = writeCardFile(dir, base, parseInt(loadAddressHex, 16), fs.readFileSync(binPath));
+    return { binPath, lstPath: fs.existsSync(lstPath) ? lstPath : undefined, loadAddressHex, cardPath };
   });
+}
+
+// The program as an SD-card file for the expansion card's SDLOAD M, in the
+// format a CE-158 writes (the firmware's RP2350/ce158_file.h): 01H, 42H
+// (machine code), "COM", the name in 16 bytes, then load address, size - 1
+// and start address, high byte first. SDLOAD M CALLs the start address: the
+// load address, as Run in pc1500emu enters it. In a card/ folder, because
+// NAME.BIN and the flat name.bin are the same file on Windows; without any _
+// in its name, which the PC-1500 can't type. Nothing is
+// written for a program that isn't in RAM (8000H up: a module's ROM).
+function writeCardFile(dir, base, loadAddress, bytes) {
+  if (!bytes.length || loadAddress >= 0x8000) return undefined;
+  const name = base.replace(/[^A-Za-z0-9-]/g, '').slice(0, 8).toUpperCase() || 'PROGRAM';
+  const header = Buffer.alloc(27);
+  header.write('\x01\x42COM' + name, 0, 'latin1');
+  header.writeUInt16BE(loadAddress, 0x15);
+  header.writeUInt16BE(bytes.length - 1, 0x17);
+  header.writeUInt16BE(loadAddress, 0x19);
+  const cardPath = path.join(dir, 'card', name + '.BIN');
+  fs.mkdirSync(path.dirname(cardPath), { recursive: true });
+  fs.writeFileSync(cardPath, Buffer.concat([header, bytes]));
+  return cardPath;
 }
 
 async function assembleCommand(clickedUri) {
@@ -265,7 +289,10 @@ async function assembleCommand(clickedUri) {
   if (!inputUri) return;
   try {
     const result = await assembleAsm(inputUri);
-    if (result) vscode.window.showInformationMessage(`Assembled ${path.basename(result.binPath)} (load at 0x${result.loadAddressHex}).`);
+    if (result) {
+      const card = result.cardPath ? ` For the SD card: card/${path.basename(result.cardPath)}.` : '';
+      vscode.window.showInformationMessage(`Assembled ${path.basename(result.binPath)} (load at 0x${result.loadAddressHex}).${card}`);
+    }
   } catch {
     // already reported to the user above
   }
@@ -327,15 +354,21 @@ async function buildC(inputUri) {
   const dir = path.dirname(inputUri.fsPath);
   const srcName = path.basename(inputUri.fsPath);
 
+  // --start=call is the script's default: only passed when it's jump, so a
+  // build-lh5801.sh from before the option still works.
+  const args = [srcName, baseHex.trim()];
+  if (vscode.workspace.getConfiguration('lh5801', inputUri).get('buildCStart', 'call') === 'jump') args.unshift('--start=jump');
+
   return withProgress(`Building ${srcName}...`, async () => {
-    const result = await runToolCommand(buildScript, [srcName, baseHex.trim()], dir);
+    const result = await runToolCommand(buildScript, args, dir);
     if (result.error) {
       const msg = `build-lh5801.sh failed: ${(result.stderr || result.error.message).trim()}`;
       vscode.window.showErrorMessage(msg);
       throw new Error(msg);
     }
     // Script prints the output path on its own first line, then
-    // "  size: N bytes, load at 0xBASE, call at 0xCALL" on the second --
+    // "  image: N bytes at 0xBASE-0xEND, RAM to 0xEND; CALL &BASE" on the
+    // second (and "  SD card: NAME.BIN -- ..." further down) --
     // see build-lh5801.sh's own final echo lines. Under the (always-WSL,
     // see the setting's own validation above) case, that first line is a
     // /mnt/c/... path from the script's own $(pwd) -- confirmed live it
@@ -344,8 +377,9 @@ async function buildC(inputUri) {
     const outLines = result.stdout.trim().split('\n');
     const outPathRaw = (outLines[0] || '').trim();
     const infoLine = outLines[1] || '';
-    const loadMatch = /load at 0x([0-9A-Fa-f]+)/.exec(infoLine);
-    const callMatch = /call at 0x([0-9A-Fa-f]+)/.exec(infoLine);
+    const loadMatch = /bytes at 0x([0-9A-Fa-f]+)/.exec(infoLine);
+    const callMatch = /CALL &([0-9A-Fa-f]+)/.exec(infoLine);
+    const cardMatch = /^\s*SD card: (\S+)/m.exec(result.stdout);
     const outPath = outPathRaw ? path.join(dir, path.basename(outPathRaw)) : '';
     if (!outPath || !fs.existsSync(outPath) || !loadMatch || !callMatch) {
       const msg = `build-lh5801.sh: couldn't parse its own output:\n${result.stdout}\n${result.stderr}`;
@@ -356,6 +390,7 @@ async function buildC(inputUri) {
       binPath: outPath,
       loadAddressHex: loadMatch[1].toUpperCase().padStart(4, '0'),
       entryHex: callMatch[1].toUpperCase().padStart(4, '0'),
+      cardPath: cardMatch ? path.join(dir, cardMatch[1]) : undefined,
     };
   });
 }
@@ -367,7 +402,8 @@ async function buildCCommand(clickedUri) {
     const result = await buildC(inputUri);
     if (result) {
       vscode.window.showInformationMessage(
-        `Built ${path.basename(result.binPath)} (load at 0x${result.loadAddressHex}, call at 0x${result.entryHex}).`
+        `Built ${path.basename(result.binPath)} (load at 0x${result.loadAddressHex}, call at 0x${result.entryHex}).` +
+          (result.cardPath ? ` For the SD card: ${path.basename(result.cardPath)}.` : '')
       );
     }
   } catch {

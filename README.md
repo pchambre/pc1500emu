@@ -645,7 +645,9 @@ running (or debugged) program without leaving the editor:
   `sdaslh5801` → `sdld` → `makebin` and produce a flat, loadable
   `<name>.bin` beside the source (plus `<name>.lst`/`.ihx`/`.map`/etc.,
   left in place rather than cleaned up, in case a link error needs
-  investigating). No load-address prompt is needed: the address comes
+  investigating). It also writes `card/<NAME>.BIN` for the expansion
+  card's `SDLOAD M`, in the CE-158's file format, unless the program loads
+  at 8000H or above (a module's ROM). No load-address prompt is needed: the address comes
   straight from the source file's own `.area ... (ABS)` / `.org`
   (matching this project's convention — see `ce150.asm`-style output),
   read back out of the linked `.ihx`'s first data record. Requires
@@ -657,10 +659,14 @@ running (or debugged) program without leaving the editor:
 - **"LH5801: Build C to BIN"** — the same idea for a `.c` file, running
   sdcc-pc1500's own `build-lh5801.sh` (prompts once for the load
   address, since a C program's base isn't self-evident the way a
-  hand-assembled/disassembled `.asm`'s `.org` is). Requires
+  hand-assembled/disassembled `.asm`'s `.org` is). The script writes the
+  SD-card file itself, `<NAME>.BIN` beside the source. Requires
   `lh5801.buildCCommand` — since it's a bash script, that's always the
   `wsl ...` form on Windows, or a plain path (or `bash <path>`) on
-  Linux/Mac.
+  Linux/Mac. `lh5801.buildCStart` says how the program ends: `call` (the
+  default) returns to whatever CALLed it; `jump` goes to BASIC's prompt,
+  for a program a CE-150's or CE-158's `CLOAD M` starts by itself (the
+  script's `--start=`).
 - **"LH5801: Run in pc1500emu"** and **"LH5801: Debug in pc1500emu"** —
   available on `.asm`/`.s`/`.c` files (assembling/building first) or an
   already-built `.bin`/`.rom`. Prompts for how to load it (as a plain
@@ -684,7 +690,7 @@ Opening this repo in VS Code also picks up:
 - `.vscode/settings.json` — associates `*.asm`/`*.s` with the extension's
   grammar (scoped to this project only), and holds `lh5801.disasmCommand`,
   `lh5801.sdasCommand` (below), and the `lh5801.linkCommand`/
-  `lh5801.makebinCommand`/`lh5801.buildCCommand`/`lh5801.emulatorPath`/
+  `lh5801.makebinCommand`/`lh5801.buildCCommand`/`lh5801.buildCStart`/`lh5801.emulatorPath`/
   `lh5801.romPath`/`lh5801.extRamExtBytes`/`lh5801.extRam0000Bytes`/
   `lh5801.isPC1500A`/`lh5801.preloadRomModules` settings the commands
   above use.
